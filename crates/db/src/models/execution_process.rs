@@ -434,18 +434,6 @@ impl ExecutionProcess {
             .ok_or(sqlx::Error::RowNotFound)
     }
 
-    pub async fn was_stopped(pool: &SqlitePool, id: Uuid) -> bool {
-        if let Ok(exp_process) = Self::find_by_id(pool, id).await
-            && exp_process.is_some_and(|ep| {
-                ep.status == ExecutionProcessStatus::Killed
-                    || ep.status == ExecutionProcessStatus::Completed
-            })
-        {
-            return true;
-        }
-        false
-    }
-
     /// Update execution process status and completion info
     pub async fn update_completion(
         pool: &SqlitePool,
@@ -476,6 +464,28 @@ impl ExecutionProcess {
 
     /// Mark a process failed only if it is still running, so a concurrent stop
     /// is never overwritten. Returns whether the process was updated.
+    /// Record completion unless the process already finished, e.g. because
+    /// Stop marked it killed. Returns whether it was updated.
+    pub async fn update_completion_if_running(
+        pool: &SqlitePool,
+        id: Uuid,
+        status: ExecutionProcessStatus,
+        exit_code: Option<i64>,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            r#"UPDATE execution_processes
+               SET status = $1, exit_code = $2, completed_at = $3
+               WHERE id = $4 AND status = 'running'"#,
+        )
+        .bind(status)
+        .bind(exit_code)
+        .bind(Utc::now())
+        .bind(id)
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn mark_failed_if_running(
         pool: &SqlitePool,
         id: Uuid,

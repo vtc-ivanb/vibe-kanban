@@ -19,6 +19,7 @@ use db::{
         },
         merge::Merge,
         repo::Repo,
+        scratch::DraftFollowUpData,
         session::{CreateSession, Session, SessionError},
         workspace::{Workspace, WorkspaceError},
         workspace_repo::WorkspaceRepo,
@@ -62,7 +63,7 @@ use worktree_manager::WorktreeError;
 use crate::services::{execution_process, notification::NotificationService};
 pub type ContainerRef = String;
 
-use crate::services::{merge_commit, merge_state};
+use crate::services::{merge_commit, merge_state, queued_message::QueueStatus};
 
 #[derive(Debug, Error)]
 pub enum ContainerError {
@@ -869,32 +870,54 @@ pub trait ContainerService {
         };
 
         for session in sessions {
-            // Hold the start lock so a process starting concurrently (e.g. an
-            // automatic restart) is either listed here or not started at all.
-            let _start_guard = self.session_start_locks().lock(session.id).await;
-            if let Ok(processes) =
-                ExecutionProcess::find_by_session_id(&self.db().pool, session.id, false).await
-            {
+            let to_stop = {
+                // Under the start lock, so a process starting concurrently (an
+                // automatic restart, the next action, a queued message) is either
+                // listed here or not started at all.
+                let _start_guard = self.session_start_locks().lock(session.id).await;
+                self.on_session_stopping(session.id);
+                let Ok(processes) =
+                    ExecutionProcess::find_by_session_id(&self.db().pool, session.id, false).await
+                else {
+                    continue;
+                };
+                let mut to_stop = Vec::new();
                 for process in processes {
                     // Skip dev server processes unless explicitly included
-                    if !include_dev_server
-                        && process.run_reason == ExecutionProcessRunReason::DevServer
+                    if process.status != ExecutionProcessStatus::Running
+                        || (!include_dev_server
+                            && process.run_reason == ExecutionProcessRunReason::DevServer)
                     {
                         continue;
                     }
-                    if process.status == ExecutionProcessStatus::Running {
-                        self.stop_execution(&process, ExecutionProcessStatus::Killed)
-                            .await
-                            .unwrap_or_else(|e| {
-                                tracing::debug!(
-                                    "Failed to stop execution process {} for workspace {}: {}",
-                                    process.id,
-                                    workspace.id,
-                                    e
-                                );
-                            });
+                    // Marked killed before the lock is released: a restart or
+                    // queued start checks the status under the lock.
+                    if let Err(e) = ExecutionProcess::update_completion(
+                        &self.db().pool,
+                        process.id,
+                        ExecutionProcessStatus::Killed,
+                        None,
+                    )
+                    .await
+                    {
+                        tracing::error!("Failed to mark process {} killed: {}", process.id, e);
                     }
+                    to_stop.push(process);
                 }
+                to_stop
+            };
+            // Stopped without the lock: their exit monitors take it to settle.
+            for process in to_stop {
+                self.stop_execution(&process, ExecutionProcessStatus::Killed)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::debug!(
+                            "Failed to stop execution process {} for workspace {}: {}",
+                            process.id,
+                            workspace.id,
+                            e
+                        );
+                    });
             }
         }
     }
@@ -912,6 +935,28 @@ pub trait ContainerService {
         execution_process: &ExecutionProcess,
         executor_action: &ExecutorAction,
     ) -> Result<(), ContainerError>;
+
+    /// Queue a follow-up to run once the session's current work is done, or
+    /// right away if it is idle. Returns the resulting queue status.
+    async fn queue_message(
+        &self,
+        session: &Session,
+        data: DraftFollowUpData,
+    ) -> Result<QueueStatus, ContainerError>;
+
+    async fn cancel_queued_message(&self, session_id: Uuid) -> QueueStatus;
+
+    async fn queue_status(&self, session_id: Uuid) -> QueueStatus;
+
+    /// Called by [`try_stop`](Self::try_stop) with the session's start lock
+    /// held, before its processes are stopped.
+    fn on_session_stopping(&self, _session_id: Uuid) {}
+
+    /// Whether processes stopped by [`try_stop`](Self::try_stop) are still
+    /// shutting down in the session.
+    fn session_is_stopping(&self, _session_id: Uuid) -> bool {
+        false
+    }
 
     async fn stop_execution(
         &self,
@@ -1337,9 +1382,14 @@ pub trait ContainerService {
     ) -> Result<ExecutionProcess, ContainerError> {
         // One coding agent per session: a second one would act on the same
         // agent session and worktree concurrently. Scripts may run alongside.
+        // An agent being stopped may still be running though marked killed.
         if *run_reason == ExecutionProcessRunReason::CodingAgent
-            && ExecutionProcess::has_running_coding_agent_for_session(&self.db().pool, session.id)
-                .await?
+            && (self.session_is_stopping(session.id)
+                || ExecutionProcess::has_running_coding_agent_for_session(
+                    &self.db().pool,
+                    session.id,
+                )
+                .await?)
         {
             return Err(ContainerError::CodingAgentAlreadyRunning);
         }
@@ -1554,7 +1604,13 @@ pub trait ContainerService {
         Ok(execution_process)
     }
 
-    async fn try_start_next_action(&self, ctx: &ExecutionContext) -> Result<(), ContainerError> {
+    /// Start the configured next action. The caller holds the session's start
+    /// lock.
+    async fn try_start_next_action(
+        &self,
+        ctx: &ExecutionContext,
+        _start_guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), ContainerError> {
         let action = ctx.execution_process.executor_action()?;
         let next_action = if let Some(next_action) = action.next_action() {
             next_action
@@ -1582,7 +1638,7 @@ pub trait ContainerService {
             ) => ExecutionProcessRunReason::CodingAgent,
         };
 
-        self.start_execution(&ctx.workspace, &ctx.session, next_action, &next_run_reason)
+        self.start_execution_locked(&ctx.workspace, &ctx.session, next_action, &next_run_reason)
             .await?;
 
         tracing::debug!("Started next action: {:?}", next_action);

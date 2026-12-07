@@ -29,6 +29,7 @@ interface UseSessionQueueInteractionResult {
 }
 
 const QUEUE_STATUS_KEY = 'queue-status';
+const QUEUE_POLL_INTERVAL_MS = 3000;
 
 /**
  * Hook to manage queue interaction for session messages.
@@ -45,6 +46,10 @@ export function useSessionQueueInteraction({
       queryKey: [QUEUE_STATUS_KEY, sessionId],
       queryFn: () => queueApi.getStatus(sessionId!),
       enabled: !!sessionId,
+      // The backend can start or drop a queued message without an event the
+      // UI sees (e.g. a run failing), so keep checking while one is queued.
+      refetchInterval: (query) =>
+        query.state.data?.status === 'queued' ? QUEUE_POLL_INTERVAL_MS : false,
     });
 
   const isQueued = queueStatus.status === 'queued';

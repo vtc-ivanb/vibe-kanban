@@ -587,6 +587,28 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
     refreshQueueStatus,
   } = useSessionQueueInteraction({ sessionId });
 
+  // A queued message that leaves the queue without the user cancelling it was
+  // sent or dropped. Clear its text from the editor so it can't be sent again;
+  // it is there when the editor loaded the draft while the message was queued.
+  const queueCancelledByUserRef = useRef(false);
+  const prevQueueRef = useRef({ sessionId, queuedMessage });
+  useEffect(() => {
+    const prev = prevQueueRef.current;
+    prevQueueRef.current = { sessionId, queuedMessage };
+    if (
+      prev.sessionId !== sessionId ||
+      prev.queuedMessage === null ||
+      queuedMessage !== null
+    ) {
+      return;
+    }
+    if (queueCancelledByUserRef.current) {
+      queueCancelledByUserRef.current = false;
+      return;
+    }
+    setLocalMessage('');
+  }, [sessionId, queuedMessage, setLocalMessage]);
+
   // Send actions
   const {
     send,
@@ -686,7 +708,10 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
   // Editor change handler
   const handleEditorChange = useCallback(
     (value: string) => {
-      if (isQueued) cancelQueue();
+      if (isQueued) {
+        queueCancelledByUserRef.current = true;
+        cancelQueue();
+      }
       if (executorConfig) {
         handleMessageChange(value, executorConfig);
       } else {
@@ -737,6 +762,7 @@ export function SessionChatBoxContainer(props: SessionChatBoxContainerProps) {
     if (queuedConfig) {
       setExecutorOverrides(queuedConfig);
     }
+    queueCancelledByUserRef.current = true;
     await cancelQueue();
   }, [
     queuedMessage,

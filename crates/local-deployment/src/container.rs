@@ -54,7 +54,7 @@ use services::services::{
     diff_stream::{self, DiffStreamHandle},
     file::FileService,
     notification::NotificationService,
-    queued_message::QueuedMessageService,
+    queued_message::{QueueStatus, QueuedMessageService},
     remote_client::RemoteClient,
     remote_sync,
 };
@@ -68,7 +68,11 @@ use utils::{
 use uuid::Uuid;
 use workspace_manager::{RepoWorkspaceInput, WorkspaceError, WorkspaceManager};
 
-use crate::{command, copy, pty::PtyService};
+use crate::{
+    command, copy,
+    pty::PtyService,
+    session_activity::{ActivityGuard, SessionActivity},
+};
 
 const WORKSPACE_TOUCH_DEBOUNCE: Duration = Duration::from_mins(2);
 
@@ -89,6 +93,77 @@ fn under_retry_cap(attempts: u32) -> bool {
     attempts < MAX_AUTO_CONTINUE_RETRIES
 }
 
+/// Whether to finalize after a run, sending any queued message. A skipped next
+/// action ends the chain: no later process will pick the queued message up.
+fn run_ends_chain(
+    already_finalized: bool,
+    next_action_skipped: bool,
+    should_finalize: bool,
+) -> bool {
+    !already_finalized && (next_action_skipped || should_finalize)
+}
+
+/// What an exit monitor decided before taking the session's start lock.
+#[derive(Default)]
+struct RunOutcome {
+    /// Start the configured next action.
+    start_next: bool,
+    /// The configured next action won't run: the agent made no changes, or it
+    /// failed to start.
+    next_action_skipped: bool,
+    /// A replacement or auto-continue now continues the session.
+    already_finalized: bool,
+    /// Resume the session after a transient Claude API stall.
+    auto_continue: bool,
+    ended_in_retryable_stall: bool,
+    restart_requested: bool,
+    /// Agent session to resume when the executor asked for a fresh process.
+    restart_session: Option<String>,
+    /// Notify and mark the turn unseen when the chain ends.
+    notify: bool,
+}
+
+/// The session's state once a run settles, for deciding on its queued message.
+struct QueueFacts {
+    /// The run is a coding agent, and a newer one has started since.
+    superseded: bool,
+    /// The run genuinely failed as a coding agent, or was killed other than
+    /// by Stop (which clears the queue itself).
+    failed: bool,
+    /// Nothing else in the session runs or has yet to settle.
+    idle: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QueueStep {
+    Keep,
+    Discard,
+    Start,
+}
+
+/// A queued message is dropped when the latest coding agent fails, and
+/// otherwise started by whichever run settles last. A superseded run has no
+/// say on dropping it, but may still be the last to settle.
+fn queue_step(facts: &QueueFacts) -> QueueStep {
+    if facts.failed && !facts.superseded {
+        QueueStep::Discard
+    } else if facts.idle {
+        QueueStep::Start
+    } else {
+        QueueStep::Keep
+    }
+}
+
+/// What became of the session's queued message when a run settled.
+#[derive(Debug, PartialEq, Eq)]
+enum QueueOutcome {
+    /// Nothing is queued: it was discarded, or there was none.
+    Empty,
+    /// It waits for another run in the session to settle, or its start failed.
+    Pending,
+    Started,
+}
+
 #[derive(Clone)]
 pub struct LocalContainerService {
     db: DBService,
@@ -96,6 +171,11 @@ pub struct LocalContainerService {
     child_store: Arc<RwLock<HashMap<Uuid, Arc<RwLock<AsyncGroupChild>>>>>,
     cancellation_tokens: Arc<RwLock<HashMap<Uuid, CancellationToken>>>,
     session_start_locks: SessionStartLocks,
+    session_activity: SessionActivity,
+    /// Agent session a queued message must resume, recorded by an agent that
+    /// asked to be restarted but settled before the message could start:
+    /// session id -> (that agent's execution id, agent session id).
+    pending_restart_sessions: Arc<std::sync::Mutex<HashMap<Uuid, (Uuid, String)>>>,
     msg_stores: Arc<RwLock<HashMap<Uuid, Arc<MsgStore>>>>,
     /// Tracks background tasks that stream logs to the database.
     /// When stopping execution, we await these to ensure logs are fully persisted.
@@ -142,6 +222,8 @@ impl LocalContainerService {
             child_store,
             cancellation_tokens,
             session_start_locks: SessionStartLocks::default(),
+            session_activity: SessionActivity::default(),
+            pending_restart_sessions: Arc::default(),
             msg_stores,
             db_stream_handles,
             exit_monitor_handles,
@@ -535,6 +617,7 @@ impl LocalContainerService {
         &self,
         exec_id: &Uuid,
         exit_signal: Option<ExecutorExitSignal>,
+        activity: Option<ActivityGuard>,
     ) -> JoinHandle<()> {
         let exec_id = *exec_id;
         let child_store = self.child_store.clone();
@@ -547,6 +630,7 @@ impl LocalContainerService {
         let mut process_exit_rx = self.spawn_os_exit_watcher(exec_id);
 
         tokio::spawn(async move {
+            let mut activity = activity;
             let has_exit_signal = exit_signal.is_some();
             let mut exit_signal_future = exit_signal
                 .map(|rx| rx.boxed()) // wait for result
@@ -623,19 +707,31 @@ impl LocalContainerService {
                 Err(_) => (None, ExecutionProcessStatus::Failed),
             };
 
-            if !ExecutionProcess::was_stopped(&db.pool, exec_id).await
-                && let Err(e) =
-                    ExecutionProcess::update_completion(&db.pool, exec_id, status, exit_code).await
+            if let Err(e) =
+                ExecutionProcess::update_completion_if_running(&db.pool, exec_id, status, exit_code)
+                    .await
             {
                 tracing::error!("Failed to update execution process completion: {}", e);
             }
 
-            if let Ok(ctx) = ExecutionProcess::load_context(&db.pool, exec_id).await {
+            let loaded = ExecutionProcess::load_context(&db.pool, exec_id).await;
+            if let Err(e) = &loaded {
+                tracing::error!("Failed to load context for execution {}: {}", exec_id, e);
+                if let Some(activity) = activity.take() {
+                    container.settle_without_context(activity).await;
+                }
+            }
+            if let Ok(ctx) = loaded {
                 if matches!(
                     ctx.execution_process.run_reason,
                     ExecutionProcessRunReason::MergeCommitMessage
                 ) {
                     container.complete_merge_commit_message(&ctx).await;
+                    if let Some(activity) = activity.take() {
+                        container
+                            .settle_run(&ctx, activity, RunOutcome::default())
+                            .await;
+                    }
                 } else {
                     // Update executor session summary if available
                     if let Err(e) = container.update_executor_session_summary(&exec_id).await {
@@ -655,8 +751,14 @@ impl LocalContainerService {
                         ExecutionProcessStatus::Running
                     );
 
-                    // A replacement process now continues the session.
-                    let mut already_finalized = restarted;
+                    let mut run = RunOutcome {
+                        // A replacement process now continues the session.
+                        already_finalized: restarted,
+                        restart_requested,
+                        restart_session: restart_session.clone(),
+                        notify: true,
+                        ..RunOutcome::default()
+                    };
 
                     if success || cleanup_done {
                         // Commit changes (if any) and get feedback about whether changes were made
@@ -684,22 +786,14 @@ impl LocalContainerService {
                         };
 
                         if should_start_next {
-                            // If the process exited successfully, start the next action
-                            if let Err(e) = container.try_start_next_action(&ctx).await {
-                                tracing::error!(
-                                    "Failed to start next action after completion: {}",
-                                    e
-                                );
-                            }
+                            run.start_next = true;
                         } else {
                             tracing::info!(
                                 "Skipping cleanup script for workspace {} - no changes made by coding agent",
                                 ctx.workspace.id
                             );
-
-                            // Manually finalize task since we're bypassing normal execution flow
-                            container.finalize_task(&ctx).await;
-                            already_finalized = true;
+                            // The chain ends here even if a next action is configured.
+                            run.next_action_skipped = true;
                         }
                     }
 
@@ -717,7 +811,7 @@ impl LocalContainerService {
                     // A retryable stall is a transient interruption, not a genuine failure:
                     // the CLI gave up mid-turn on a recoverable API error. Both the
                     // auto-continue path and the queued-message path key off this.
-                    let ended_in_retryable_stall = is_claude
+                    run.ended_in_retryable_stall = is_claude
                         && matches!(
                             ctx.execution_process.run_reason,
                             ExecutionProcessRunReason::CodingAgent
@@ -725,9 +819,9 @@ impl LocalContainerService {
                         && matches!(ctx.execution_process.status, ExecutionProcessStatus::Failed)
                         && container.last_turn_ended_in_retryable_stall(&exec_id);
 
-                    if !already_finalized
+                    if !run.already_finalized
                         && auto_continue_enabled
-                        && ended_in_retryable_stall
+                        && run.ended_in_retryable_stall
                         && !container.queued_message_service.has_queued(ctx.session.id)
                     {
                         // `consecutive_auto_continue_count` counts auto-continues STRICTLY BEFORE
@@ -752,37 +846,7 @@ impl LocalContainerService {
                                 MAX_AUTO_CONTINUE_RETRIES
                             );
                             tokio::time::sleep(AUTO_CONTINUE_BACKOFF).await;
-
-                            // Re-check after the backoff: a user may have started or
-                            // queued a follow-up during the sleep. Don't spawn a
-                            // competing run in that case.
-                            let superseded =
-                                container.queued_message_service.has_queued(ctx.session.id)
-                                    || ExecutionProcess::has_running_coding_agent_for_session(
-                                        &db.pool,
-                                        ctx.session.id,
-                                    )
-                                    .await
-                                    .unwrap_or(true);
-                            if superseded {
-                                tracing::info!(
-                                    "Skipping auto-continue for session {}: superseded by a user follow-up during backoff",
-                                    ctx.session.id
-                                );
-                            } else {
-                                match container.start_auto_continue(&ctx).await {
-                                    Ok(_) => {
-                                        already_finalized = true; // a new run is now in flight; do not finalize
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            "Failed to start auto-continue for session {}: {e}",
-                                            ctx.session.id
-                                        );
-                                        // fall through to normal finalize
-                                    }
-                                }
-                            }
+                            run.auto_continue = true;
                         } else {
                             tracing::warn!(
                                 "Session {} hit auto-continue cap ({}); finalizing as failed",
@@ -792,151 +856,8 @@ impl LocalContainerService {
                         }
                     }
 
-                    if !already_finalized && container.should_finalize(&ctx) {
-                        let has_chained_follow_up = ctx
-                            .execution_process
-                            .executor_action()
-                            .ok()
-                            .and_then(|action| action.next_action())
-                            .is_some();
-                        let mut started_queued_follow_up = false;
-
-                        // Only execute queued messages if the execution succeeded.
-                        // If it failed or was killed, just clear the queue and finalize —
-                        // EXCEPT a retryable API stall or an agent that asked to be
-                        // restarted, which are transient interruptions rather than real
-                        // failures, so the user's queued message should still run
-                        // (resuming the session) instead of being discarded.
-                        let should_execute_queued = !matches!(
-                            ctx.execution_process.status,
-                            ExecutionProcessStatus::Failed | ExecutionProcessStatus::Killed
-                        ) || ended_in_retryable_stall
-                            || (restart_requested
-                                && ctx.execution_process.status != ExecutionProcessStatus::Killed);
-
-                        if let Some(queued_msg) =
-                            container.queued_message_service.take_queued(ctx.session.id)
-                        {
-                            if should_execute_queued {
-                                tracing::info!(
-                                    "Found queued message for session {}, starting follow-up execution",
-                                    ctx.session.id
-                                );
-
-                                // Delete the scratch since we're consuming the queued message
-                                if let Err(e) = Scratch::delete(
-                                    &db.pool,
-                                    ctx.session.id,
-                                    &ScratchType::DraftFollowUp,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        "Failed to delete scratch after consuming queued message: {}",
-                                        e
-                                    );
-                                }
-
-                                // Execute the queued follow-up
-                                if let Err(e) = container
-                                    .start_queued_follow_up(
-                                        &ctx,
-                                        &queued_msg.data,
-                                        restart_session.as_deref(),
-                                    )
-                                    .await
-                                {
-                                    tracing::error!("Failed to start queued follow-up: {}", e);
-                                    // Fall back to finalization if follow-up fails
-                                    container.finalize_task(&ctx).await;
-                                } else {
-                                    started_queued_follow_up = true;
-                                }
-                            } else {
-                                // Execution failed or was killed - discard the queued message and finalize
-                                tracing::info!(
-                                    "Discarding queued message for session {} due to execution status {:?}",
-                                    ctx.session.id,
-                                    ctx.execution_process.status
-                                );
-                                container.finalize_task(&ctx).await;
-                            }
-                        } else {
-                            container.finalize_task(&ctx).await;
-                        }
-
-                        let should_mark_turn_unseen = matches!(
-                            ctx.execution_process.run_reason,
-                            ExecutionProcessRunReason::CodingAgent
-                        ) && !has_chained_follow_up
-                            && !started_queued_follow_up;
-
-                        if should_mark_turn_unseen
-                            && let Err(e) = CodingAgentTurn::mark_unseen_by_execution_process_id(
-                                &db.pool,
-                                ctx.execution_process.id,
-                            )
-                            .await
-                        {
-                            tracing::warn!(
-                                "Failed to mark coding agent turn unseen for execution {}: {}",
-                                ctx.execution_process.id,
-                                e
-                            );
-                        }
-                    }
-
-                    // When a parallel setup script finishes and no coding agent is running,
-                    // consume any queued message that was stuck waiting
-                    if matches!(
-                        ctx.execution_process.run_reason,
-                        ExecutionProcessRunReason::SetupScript
-                    ) && !container.should_finalize(&ctx)
-                    {
-                        let has_running_agent =
-                            ExecutionProcess::has_running_coding_agent_for_session(
-                                &db.pool,
-                                ctx.session.id,
-                            )
-                            .await
-                            .unwrap_or(true);
-
-                        if !has_running_agent
-                            && let Some(queued_msg) =
-                                container.queued_message_service.take_queued(ctx.session.id)
-                        {
-                            tracing::info!(
-                                "Parallel setup script finished with queued message for session {}, starting follow-up",
-                                ctx.session.id
-                            );
-
-                            if let Err(e) = Scratch::delete(
-                                &db.pool,
-                                ctx.session.id,
-                                &ScratchType::DraftFollowUp,
-                            )
-                            .await
-                            {
-                                tracing::warn!(
-                                    "Failed to delete scratch after consuming queued message: {}",
-                                    e
-                                );
-                            }
-
-                            if let Err(e) = container
-                                .start_queued_follow_up(
-                                    &ctx,
-                                    &queued_msg.data,
-                                    restart_session.as_deref(),
-                                )
-                                .await
-                            {
-                                tracing::error!(
-                                    "Failed to start queued follow-up from setup script completion: {}",
-                                    e
-                                );
-                            }
-                        }
+                    if let Some(activity) = activity.take() {
+                        container.settle_run(&ctx, activity, run).await;
                     }
 
                     // Fire analytics event when CodingAgent execution has finished
@@ -1425,21 +1346,337 @@ impl LocalContainerService {
         }
     }
 
+    /// Second half of an exit monitor, run under the session's start lock:
+    /// start the next action or an auto-continue, hand the queued message on,
+    /// then notify. The lock orders this against queueing, cancelling, Stop
+    /// and every other start in the session.
+    async fn settle_run(
+        &self,
+        ctx: &ExecutionContext,
+        activity: ActivityGuard,
+        mut run: RunOutcome,
+    ) {
+        let start_guard = self.session_start_locks.lock(ctx.session.id).await;
+        // Re-read: Stop may have killed or flagged this run in the meantime.
+        let fresh = ExecutionProcess::load_context(&self.db.pool, ctx.execution_process.id)
+            .await
+            .ok();
+        let ctx = fresh.as_ref().unwrap_or(ctx);
+        // Flagged by Stop, which also cleared the queue.
+        let stop_requested = activity.is_stopped();
+        let stopped =
+            stop_requested || ctx.execution_process.status == ExecutionProcessStatus::Killed;
+
+        if run.start_next {
+            if stopped {
+                run.next_action_skipped = true;
+            } else if let Err(e) = self.try_start_next_action(ctx, &start_guard).await {
+                tracing::error!("Failed to start next action after completion: {}", e);
+                run.next_action_skipped = true;
+            }
+        }
+
+        if run.auto_continue {
+            // The user may have stopped, started or queued a follow-up during
+            // the backoff. Don't spawn a competing run in that case.
+            let superseded = stopped
+                || self.queued_message_service.has_queued(ctx.session.id)
+                || self.has_newer_coding_agent(ctx).await
+                || ExecutionProcess::has_running_coding_agent_for_session(
+                    &self.db.pool,
+                    ctx.session.id,
+                )
+                .await
+                .unwrap_or(true);
+            if superseded {
+                tracing::info!(
+                    "Skipping auto-continue for session {}: superseded during backoff",
+                    ctx.session.id
+                );
+            } else {
+                match self.start_auto_continue(ctx, &start_guard).await {
+                    Ok(_) => run.already_finalized = true,
+                    Err(e) => tracing::error!(
+                        "Failed to start auto-continue for session {}: {e}",
+                        ctx.session.id
+                    ),
+                }
+            }
+        }
+
+        // This run is settled; whoever settles last hands the queue on.
+        drop(activity);
+        let queue = self
+            .settle_queue(ctx, &run, stop_requested, &start_guard)
+            .await;
+        drop(start_guard);
+        // A queued message that started or is still waiting continues the
+        // session, so its run is not complete yet.
+        let continues = queue != QueueOutcome::Empty;
+
+        if !run.notify
+            || !run_ends_chain(
+                run.already_finalized,
+                run.next_action_skipped,
+                self.should_finalize(ctx),
+            )
+        {
+            return;
+        }
+
+        if !continues && !stopped {
+            self.finalize_task(ctx).await;
+        }
+
+        let has_chained_follow_up = ctx
+            .execution_process
+            .executor_action()
+            .ok()
+            .and_then(|action| action.next_action())
+            .is_some();
+        let should_mark_turn_unseen = matches!(
+            ctx.execution_process.run_reason,
+            ExecutionProcessRunReason::CodingAgent
+        ) && !has_chained_follow_up
+            && !run.next_action_skipped
+            && !continues;
+
+        if should_mark_turn_unseen
+            && let Err(e) = CodingAgentTurn::mark_unseen_by_execution_process_id(
+                &self.db.pool,
+                ctx.execution_process.id,
+            )
+            .await
+        {
+            tracing::warn!(
+                "Failed to mark coding agent turn unseen for execution {}: {}",
+                ctx.execution_process.id,
+                e
+            );
+        }
+    }
+
+    /// Start, discard or keep the session's queued message once `ctx`'s run
+    /// has settled. `stop_requested` is set if Stop flagged the run.
+    async fn settle_queue(
+        &self,
+        ctx: &ExecutionContext,
+        run: &RunOutcome,
+        stop_requested: bool,
+        start_guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> QueueOutcome {
+        let session_id = ctx.session.id;
+        if !self.queued_message_service.has_queued(session_id) {
+            return QueueOutcome::Empty;
+        }
+        let is_agent = ctx.execution_process.run_reason == ExecutionProcessRunReason::CodingAgent;
+        let status = &ctx.execution_process.status;
+        let superseded = is_agent && self.has_newer_coding_agent(ctx).await;
+        let facts = QueueFacts {
+            superseded,
+            // A retryable stall or a requested restart is a transient
+            // interruption: the queued message still runs, resuming the session.
+            failed: !stop_requested
+                && ((is_agent
+                    && *status == ExecutionProcessStatus::Failed
+                    && !run.ended_in_retryable_stall
+                    && !run.restart_requested)
+                    || *status == ExecutionProcessStatus::Killed),
+            idle: self.session_is_idle(session_id).await,
+        };
+        match queue_step(&facts) {
+            QueueStep::Keep => {
+                if let Some(agent_session_id) = &run.restart_session
+                    && !superseded
+                {
+                    self.pending_restart_sessions.lock().unwrap().insert(
+                        session_id,
+                        (ctx.execution_process.id, agent_session_id.clone()),
+                    );
+                }
+                QueueOutcome::Pending
+            }
+            QueueStep::Discard => {
+                tracing::info!(
+                    "Discarding queued message for session {}: execution {} ended {:?}",
+                    session_id,
+                    ctx.execution_process.id,
+                    status
+                );
+                self.queued_message_service.take_queued(session_id);
+                self.pending_restart_sessions
+                    .lock()
+                    .unwrap()
+                    .remove(&session_id);
+                QueueOutcome::Empty
+            }
+            QueueStep::Start => {
+                let restart_session = match &run.restart_session {
+                    Some(id) if !superseded => Some(id.clone()),
+                    _ => self.pending_restart_session(session_id).await,
+                };
+                match self
+                    .start_queued_message_locked(
+                        &ctx.workspace,
+                        &ctx.session,
+                        restart_session.as_deref(),
+                        start_guard,
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => QueueOutcome::Started,
+                    Ok(None) => QueueOutcome::Empty,
+                    Err(e) => {
+                        tracing::error!(
+                            "Failed to start queued follow-up for session {}; it stays queued: {}",
+                            session_id,
+                            e
+                        );
+                        QueueOutcome::Pending
+                    }
+                }
+            }
+        }
+    }
+
+    /// The agent session recorded for the queued message by an agent that
+    /// asked to be restarted, if that agent is still the session's latest.
+    async fn pending_restart_session(&self, session_id: Uuid) -> Option<String> {
+        let (exec_id, agent_session_id) = self
+            .pending_restart_sessions
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .cloned()?;
+        let latest = ExecutionProcess::find_by_session_id(&self.db.pool, session_id, false)
+            .await
+            .ok()?
+            .into_iter()
+            .filter(|p| p.run_reason == ExecutionProcessRunReason::CodingAgent)
+            .max_by_key(|p| p.created_at)?;
+        (latest.id == exec_id).then_some(agent_session_id)
+    }
+
+    /// Settle a run whose context could not be loaded: start the queued
+    /// message if the session is otherwise idle, so it isn't stranded.
+    async fn settle_without_context(&self, activity: ActivityGuard) {
+        let session_id = activity.session_id();
+        let start_guard = self.session_start_locks.lock(session_id).await;
+        let stop_requested = activity.is_stopped();
+        drop(activity);
+        if stop_requested
+            || !self.queued_message_service.has_queued(session_id)
+            || !self.session_is_idle(session_id).await
+        {
+            return;
+        }
+        let Ok(Some(session)) = Session::find_by_id(&self.db.pool, session_id).await else {
+            return;
+        };
+        let Ok(Some(workspace)) = Workspace::find_by_id(&self.db.pool, session.workspace_id).await
+        else {
+            return;
+        };
+        let restart_session = self.pending_restart_session(session_id).await;
+        if let Err(e) = self
+            .start_queued_message_locked(
+                &workspace,
+                &session,
+                restart_session.as_deref(),
+                &start_guard,
+            )
+            .await
+        {
+            tracing::error!(
+                "Failed to start queued follow-up for session {}; it stays queued: {}",
+                session_id,
+                e
+            );
+        }
+    }
+
+    /// Whether a coding agent started in the session after `ctx`'s.
+    async fn has_newer_coding_agent(&self, ctx: &ExecutionContext) -> bool {
+        match ExecutionProcess::find_by_session_id(&self.db.pool, ctx.session.id, false).await {
+            Ok(processes) => processes.iter().any(|p| {
+                p.id != ctx.execution_process.id
+                    && p.run_reason == ExecutionProcessRunReason::CodingAgent
+                    && p.created_at >= ctx.execution_process.created_at
+            }),
+            // Can't tell: leave the queue to the newer run, if any.
+            Err(_) => true,
+        }
+    }
+
+    /// No process in the session runs or has yet to settle. The caller holds
+    /// the session's start lock.
+    async fn session_is_idle(&self, session_id: Uuid) -> bool {
+        self.session_activity.is_idle(session_id)
+            && !ExecutionProcess::has_running_non_dev_server_processes_for_session(
+                &self.db.pool,
+                session_id,
+            )
+            .await
+            .unwrap_or(true)
+    }
+
+    /// Start the session's queued message, if any, and dequeue it once
+    /// started. On failure it stays queued. The caller holds the session's
+    /// start lock, so nothing can queue, cancel or start in between.
+    async fn start_queued_message_locked(
+        &self,
+        workspace: &Workspace,
+        session: &Session,
+        restart_session_id: Option<&str>,
+        start_guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<Option<ExecutionProcess>, ContainerError> {
+        let Some(queued) = self.queued_message_service.get_queued(session.id) else {
+            return Ok(None);
+        };
+        tracing::info!("Starting queued follow-up for session {}", session.id);
+        let process = self
+            .start_queued_follow_up(
+                workspace,
+                session,
+                &queued.data,
+                restart_session_id,
+                start_guard,
+            )
+            .await?;
+        // Draft first: draft edits are refused while a message is queued.
+        if let Err(e) =
+            Scratch::delete(&self.db.pool, session.id, &ScratchType::DraftFollowUp).await
+        {
+            tracing::warn!(
+                "Failed to delete scratch after consuming queued message: {}",
+                e
+            );
+        }
+        self.queued_message_service.take_queued(session.id);
+        self.pending_restart_sessions
+            .lock()
+            .unwrap()
+            .remove(&session.id);
+        Ok(Some(process))
+    }
+
     /// Start a follow-up execution from a queued message
     async fn start_queued_follow_up(
         &self,
-        ctx: &ExecutionContext,
+        workspace: &Workspace,
+        session: &Session,
         queued_data: &DraftFollowUpData,
         restart_session_id: Option<&str>,
+        _start_guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<ExecutionProcess, ContainerError> {
         let executor_profile_id = queued_data.executor_config.profile_id();
 
         // Validate executor matches session if session has prior executions
         let expected_executor: Option<String> =
-            ExecutionProcess::latest_executor_profile_for_session(&self.db.pool, ctx.session.id)
+            ExecutionProcess::latest_executor_profile_for_session(&self.db.pool, session.id)
                 .await?
                 .map(|profile| profile.executor.to_string())
-                .or_else(|| ctx.session.executor.clone());
+                .or_else(|| session.executor.clone());
 
         if let Some(expected) = expected_executor {
             let actual = executor_profile_id.executor.to_string();
@@ -1448,10 +1685,10 @@ impl LocalContainerService {
             }
         }
 
-        if ctx.session.executor.is_none() {
+        if session.executor.is_none() {
             Session::update_executor(
                 &self.db.pool,
-                ctx.session.id,
+                session.id,
                 &executor_profile_id.executor.to_string(),
             )
             .await?;
@@ -1461,17 +1698,15 @@ impl LocalContainerService {
         // reached database persistence. Only ordinary queued runs need a lookup.
         let agent_session_id = match restart_session_id {
             Some(session_id) => Some(session_id.to_owned()),
-            None => CodingAgentTurn::find_latest_session_info(&self.db.pool, ctx.session.id)
+            None => CodingAgentTurn::find_latest_session_info(&self.db.pool, session.id)
                 .await?
                 .map(|info| info.session_id),
         };
 
-        let repos =
-            WorkspaceRepo::find_repos_for_workspace(&self.db.pool, ctx.workspace.id).await?;
+        let repos = WorkspaceRepo::find_repos_for_workspace(&self.db.pool, workspace.id).await?;
         let cleanup_action = self.cleanup_actions_for_repos(&repos);
 
-        let working_dir = ctx
-            .session
+        let working_dir = session
             .agent_working_dir
             .as_ref()
             .filter(|dir| !dir.is_empty())
@@ -1481,9 +1716,9 @@ impl LocalContainerService {
 
         let action = ExecutorAction::new(action_type, cleanup_action.map(Box::new));
 
-        self.start_execution(
-            &ctx.workspace,
-            &ctx.session,
+        self.start_execution_locked(
+            workspace,
+            session,
             &action,
             &ExecutionProcessRunReason::CodingAgent,
         )
@@ -1495,6 +1730,7 @@ impl LocalContainerService {
     async fn start_auto_continue(
         &self,
         ctx: &ExecutionContext,
+        start_guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<ExecutionProcess, ContainerError> {
         // AUTO_CONTINUE_PROMPT is the shared module-level const — the counter reads
         // it to identify prior auto-continues, so both must use the exact same
@@ -1507,8 +1743,7 @@ impl LocalContainerService {
                 ctx.session.id
             )));
         };
-        let start_guard = self.session_start_locks.lock(ctx.session.id).await;
-        self.start_resume_follow_up(ctx, AUTO_CONTINUE_PROMPT, info.session_id, &start_guard)
+        self.start_resume_follow_up(ctx, AUTO_CONTINUE_PROMPT, info.session_id, start_guard)
             .await
     }
 
@@ -1981,10 +2216,72 @@ impl ContainerService for LocalContainerService {
         }
 
         // Spawn unified exit monitor: watches OS exit and optional executor signal
-        let hn = self.spawn_exit_monitor(&execution_process.id, spawned.exit_signal);
+        let activity =
+            (execution_process.run_reason != ExecutionProcessRunReason::DevServer).then(|| {
+                self.session_activity
+                    .enter(execution_process.session_id, execution_process.id)
+            });
+        let hn = self.spawn_exit_monitor(&execution_process.id, spawned.exit_signal, activity);
         self.add_exit_monitor_handle(execution_process.id, hn).await;
 
         Ok(())
+    }
+
+    async fn queue_message(
+        &self,
+        session: &Session,
+        data: DraftFollowUpData,
+    ) -> Result<QueueStatus, ContainerError> {
+        let workspace = Workspace::find_by_id(&self.db.pool, session.workspace_id)
+            .await?
+            .ok_or_else(|| ContainerError::Other(anyhow!("Workspace not found")))?;
+        let start_guard = self.session_start_locks.lock(session.id).await;
+        self.queued_message_service.queue_message(session.id, data);
+        // Otherwise the run in progress starts it once it settles.
+        if self.session_is_idle(session.id).await
+            && let Err(e) = self
+                .start_queued_message_locked(&workspace, session, None, &start_guard)
+                .await
+        {
+            tracing::error!(
+                "Failed to start queued message for session {}; it stays queued: {}",
+                session.id,
+                e
+            );
+        }
+        Ok(self.queued_message_service.get_status(session.id))
+    }
+
+    async fn cancel_queued_message(&self, session_id: Uuid) -> QueueStatus {
+        let _start_guard = self.session_start_locks.lock(session_id).await;
+        self.queued_message_service.cancel_queued(session_id);
+        self.pending_restart_sessions
+            .lock()
+            .unwrap()
+            .remove(&session_id);
+        self.queued_message_service.get_status(session_id)
+    }
+
+    async fn queue_status(&self, session_id: Uuid) -> QueueStatus {
+        // Waits for a queued message being started, so it is never reported
+        // queued once its run is visible.
+        let _start_guard = self.session_start_locks.lock(session_id).await;
+        self.queued_message_service.get_status(session_id)
+    }
+
+    fn on_session_stopping(&self, session_id: Uuid) {
+        // Nothing queued runs after Stop, and runs still settling start
+        // nothing more.
+        self.queued_message_service.cancel_queued(session_id);
+        self.pending_restart_sessions
+            .lock()
+            .unwrap()
+            .remove(&session_id);
+        self.session_activity.mark_stopped(session_id);
+    }
+
+    fn session_is_stopping(&self, session_id: Uuid) -> bool {
+        self.session_activity.is_stopping(session_id)
     }
 
     async fn stop_execution(
@@ -2714,6 +3011,66 @@ mod unresponsive_agent_restart_tests {
         assert_eq!(req.session_id, "first-session");
         assert_eq!(req.executor_config, kimi_config());
         assert_eq!(req.working_dir.as_deref(), Some("packages/api"));
+    }
+}
+
+#[cfg(test)]
+mod queue_step_tests {
+    use super::*;
+
+    fn step(superseded: bool, failed: bool, idle: bool) -> QueueStep {
+        queue_step(&QueueFacts {
+            superseded,
+            failed,
+            idle,
+        })
+    }
+
+    #[test]
+    fn last_run_to_settle_starts_the_message() {
+        assert_eq!(step(false, false, true), QueueStep::Start);
+    }
+
+    #[test]
+    fn busy_session_keeps_it_for_the_last_run() {
+        assert_eq!(step(false, false, false), QueueStep::Keep);
+        assert_eq!(step(true, false, false), QueueStep::Keep);
+    }
+
+    #[test]
+    fn failed_latest_agent_discards_it_even_while_others_run() {
+        assert_eq!(step(false, true, true), QueueStep::Discard);
+        assert_eq!(step(false, true, false), QueueStep::Discard);
+    }
+
+    #[test]
+    fn superseded_run_cannot_discard_it() {
+        assert_eq!(step(true, true, false), QueueStep::Keep);
+    }
+
+    #[test]
+    fn superseded_run_settling_last_still_starts_it() {
+        // Otherwise nothing is left to start it once the newer run settled.
+        assert_eq!(step(true, false, true), QueueStep::Start);
+        assert_eq!(step(true, true, true), QueueStep::Start);
+    }
+}
+
+#[cfg(test)]
+mod run_ends_chain_tests {
+    use super::*;
+
+    #[test]
+    fn run_without_changes_ends_chain() {
+        // Regardless of whether a cleanup script was configured.
+        assert!(run_ends_chain(false, true, true));
+        assert!(run_ends_chain(false, true, false));
+    }
+
+    #[test]
+    fn pending_next_action_or_replacement_keeps_chain_open() {
+        assert!(!run_ends_chain(false, false, false));
+        assert!(!run_ends_chain(true, false, true));
     }
 }
 

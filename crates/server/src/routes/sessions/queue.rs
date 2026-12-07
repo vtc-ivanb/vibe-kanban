@@ -6,7 +6,7 @@ use db::models::{scratch::DraftFollowUpData, session::Session};
 use deployment::Deployment;
 use executors::profile::ExecutorConfig;
 use serde::Deserialize;
-use services::services::queued_message::QueueStatus;
+use services::services::{container::ContainerService, queued_message::QueueStatus};
 use ts_rs::TS;
 use utils::response::ApiResponse;
 
@@ -30,23 +30,22 @@ async fn queue_message(
         executor_config: payload.executor_config,
     };
 
-    let queued = deployment
-        .queued_message_service()
-        .queue_message(session.id, data);
+    let status = deployment.container().queue_message(&session, data).await?;
 
-    deployment
-        .track_if_analytics_allowed(
-            "follow_up_queued",
-            serde_json::json!({
-                "session_id": session.id.to_string(),
-                "workspace_id": session.workspace_id.to_string(),
-            }),
-        )
-        .await;
+    // Started right away when the session was idle: not a queued follow-up.
+    if matches!(status, QueueStatus::Queued { .. }) {
+        deployment
+            .track_if_analytics_allowed(
+                "follow_up_queued",
+                serde_json::json!({
+                    "session_id": session.id.to_string(),
+                    "workspace_id": session.workspace_id.to_string(),
+                }),
+            )
+            .await;
+    }
 
-    Ok(ResponseJson(ApiResponse::success(QueueStatus::Queued {
-        message: queued,
-    })))
+    Ok(ResponseJson(ApiResponse::success(status)))
 }
 
 /// Cancel a queued follow-up message
@@ -54,9 +53,10 @@ async fn cancel_queued_message(
     Extension(session): Extension<Session>,
     State(deployment): State<DeploymentImpl>,
 ) -> Result<ResponseJson<ApiResponse<QueueStatus>>, ApiError> {
-    deployment
-        .queued_message_service()
-        .cancel_queued(session.id);
+    let status = deployment
+        .container()
+        .cancel_queued_message(session.id)
+        .await;
 
     deployment
         .track_if_analytics_allowed(
@@ -68,7 +68,7 @@ async fn cancel_queued_message(
         )
         .await;
 
-    Ok(ResponseJson(ApiResponse::success(QueueStatus::Empty)))
+    Ok(ResponseJson(ApiResponse::success(status)))
 }
 
 /// Get the current queue status for a session's workspace
@@ -76,7 +76,7 @@ async fn get_queue_status(
     Extension(session): Extension<Session>,
     State(deployment): State<DeploymentImpl>,
 ) -> Result<ResponseJson<ApiResponse<QueueStatus>>, ApiError> {
-    let status = deployment.queued_message_service().get_status(session.id);
+    let status = deployment.container().queue_status(session.id).await;
 
     Ok(ResponseJson(ApiResponse::success(status)))
 }
