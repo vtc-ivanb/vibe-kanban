@@ -27,7 +27,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use agent_client_protocol as proto;
+use agent_client_protocol::v1::schema as proto;
 use serde::Deserialize;
 
 /// Re-prompts in a row in which the agent made no tool call before giving up.
@@ -125,7 +125,7 @@ impl BackgroundTaskTracker {
         }
         let Some(Ok(notification)) = message
             .get("params")
-            .map(|params| proto::SessionNotification::deserialize(params))
+            .map(proto::SessionNotification::deserialize)
         else {
             return;
         };

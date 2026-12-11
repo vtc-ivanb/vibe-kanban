@@ -198,8 +198,24 @@ Click the **Default** badge next to a configuration to make it the default for t
 </Tab>
 
 <Tab title="QWEN_CODE">
+  <ParamField path="model" type="string">
+  Model to run, as listed by the Qwen CLI. The selector reads the available models from the CLI.
+  </ParamField>
+
+  <ParamField path="agent" type="string">
+  Override the session mode. Qwen Code uses its approval modes here: `plan`, `default`, `auto-edit`, `auto`, or `yolo`.
+  </ParamField>
+
+  <ParamField path="reasoning_effort" type="string">
+  Reasoning effort for the session: `none`, `low`, `medium`, `high`, `xhigh`, or `max`. The tiers offered depend on the model.
+  </ParamField>
+
+  <ParamField path="plan_mode" type="boolean">
+  Start sessions in plan mode. Set automatically when the permission policy is `Plan`.
+  </ParamField>
+
   <ParamField path="yolo" type="boolean">
-  Run without confirmations
+  Run without confirmations. Set to `false` to require approval through Vibe Kanban.
   </ParamField>
 
   [View full documentation →](https://qwenlm.github.io/qwen-code-docs/en/cli/index)

@@ -3,8 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use agent_client_protocol::{self as acp};
-use async_trait::async_trait;
+use agent_client_protocol::{self as acp, v1::schema};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -15,7 +14,8 @@ use crate::{
     executors::acp::{AcpEvent, ApprovalResponse},
 };
 
-/// ACP client that handles agent-client protocol communication
+/// ACP client state: turns agent messages into [`AcpEvent`]s and resolves
+/// permission requests through the configured approval service.
 #[derive(Clone)]
 pub struct AcpClient {
     event_tx: mpsc::UnboundedSender<AcpEvent>,
@@ -117,14 +117,65 @@ impl AcpClient {
         let mut q = self.feedback_queue.lock().await;
         q.drain(..).collect()
     }
-}
 
-#[async_trait(?Send)]
-impl acp::Client for AcpClient {
-    async fn request_permission(
+    /// Handle a `session/update` notification from the agent.
+    pub fn handle_session_notification(
         &self,
-        args: acp::RequestPermissionRequest,
-    ) -> Result<acp::RequestPermissionResponse, acp::Error> {
+        args: schema::SessionNotification,
+    ) -> Result<(), acp::Error> {
+        self.processed_notifications.fetch_add(1, Ordering::AcqRel);
+        self.notification_processed.notify_one();
+        if self.replaying_history.load(Ordering::Acquire) {
+            self.replayed_notifications.fetch_add(1, Ordering::AcqRel);
+            self.replay_notification_processed.notify_one();
+            return Ok(());
+        }
+
+        match &args.update {
+            schema::SessionUpdate::AgentMessageChunk(chunk) => {
+                let has_content = match &chunk.content {
+                    schema::ContentBlock::Text(text) => !text.text.trim().is_empty(),
+                    _ => true,
+                };
+                if has_content {
+                    self.final_message_after_tool.store(true, Ordering::Release);
+                }
+            }
+            schema::SessionUpdate::ToolCall(_) => {
+                self.turn_had_tools.store(true, Ordering::Release);
+                self.final_message_after_tool
+                    .store(false, Ordering::Release);
+            }
+            _ => {}
+        }
+
+        // Convert to typed events
+        let event = match args.update {
+            schema::SessionUpdate::AgentMessageChunk(chunk) => {
+                Some(AcpEvent::Message(chunk.content))
+            }
+            schema::SessionUpdate::AgentThoughtChunk(chunk) => {
+                Some(AcpEvent::Thought(chunk.content))
+            }
+            schema::SessionUpdate::ToolCall(tc) => Some(AcpEvent::ToolCall(tc)),
+            schema::SessionUpdate::ToolCallUpdate(update) => Some(AcpEvent::ToolUpdate(update)),
+            schema::SessionUpdate::Plan(plan) => Some(AcpEvent::Plan(plan)),
+            _ => Some(AcpEvent::Other(args)),
+        };
+
+        if let Some(event) = event {
+            self.send_event(event);
+        }
+
+        Ok(())
+    }
+
+    /// Resolve a `session/request_permission` request through the approval
+    /// service (or auto-approve when none is configured).
+    pub async fn request_permission(
+        &self,
+        args: schema::RequestPermissionRequest,
+    ) -> Result<schema::RequestPermissionResponse, acp::Error> {
         self.send_event(AcpEvent::RequestPermission(args.clone()));
 
         if self.approvals.is_none() {
@@ -132,25 +183,25 @@ impl acp::Client for AcpClient {
             let chosen_option = args
                 .options
                 .iter()
-                .find(|o| matches!(o.kind, acp::PermissionOptionKind::AllowAlways))
+                .find(|o| matches!(o.kind, schema::PermissionOptionKind::AllowAlways))
                 .or_else(|| {
                     args.options
                         .iter()
-                        .find(|o| matches!(o.kind, acp::PermissionOptionKind::AllowOnce))
+                        .find(|o| matches!(o.kind, schema::PermissionOptionKind::AllowOnce))
                 })
                 .or_else(|| args.options.first());
 
             let outcome = if let Some(opt) = chosen_option {
                 debug!("Auto-approving permission with option: {}", opt.option_id);
-                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
+                schema::RequestPermissionOutcome::Selected(schema::SelectedPermissionOutcome::new(
                     opt.option_id.clone(),
                 ))
             } else {
                 warn!("No permission options available, cancelling");
-                acp::RequestPermissionOutcome::Cancelled
+                schema::RequestPermissionOutcome::Cancelled
             };
 
-            return Ok(acp::RequestPermissionResponse::new(outcome));
+            return Ok(schema::RequestPermissionResponse::new(outcome));
         }
 
         let tool_call_id = args.tool_call.tool_call_id.0.to_string();
@@ -185,11 +236,11 @@ impl acp::Client for AcpClient {
                 let chosen = args
                     .options
                     .iter()
-                    .find(|o| matches!(o.kind, acp::PermissionOptionKind::AllowOnce));
+                    .find(|o| matches!(o.kind, schema::PermissionOptionKind::AllowOnce));
                 if let Some(opt) = chosen {
-                    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
-                        opt.option_id.clone(),
-                    ))
+                    schema::RequestPermissionOutcome::Selected(
+                        schema::SelectedPermissionOutcome::new(opt.option_id.clone()),
+                    )
                 } else {
                     tracing::error!("No suitable approval option found, cancelling");
                     return Err(acp::Error::invalid_request());
@@ -203,24 +254,24 @@ impl acp::Client for AcpClient {
                 let chosen = args
                     .options
                     .iter()
-                    .find(|o| matches!(o.kind, acp::PermissionOptionKind::RejectOnce));
+                    .find(|o| matches!(o.kind, schema::PermissionOptionKind::RejectOnce));
                 if let Some(opt) = chosen {
-                    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
-                        opt.option_id.clone(),
-                    ))
+                    schema::RequestPermissionOutcome::Selected(
+                        schema::SelectedPermissionOutcome::new(opt.option_id.clone()),
+                    )
                 } else {
                     warn!("No permission options for denial, cancelling");
-                    acp::RequestPermissionOutcome::Cancelled
+                    schema::RequestPermissionOutcome::Cancelled
                 }
             }
             ApprovalStatus::TimedOut => {
                 warn!("Approval timed out");
-                acp::RequestPermissionOutcome::Cancelled
+                schema::RequestPermissionOutcome::Cancelled
             }
             ApprovalStatus::Pending => {
                 // This should not occur after waiter resolves
                 warn!("Approval resolved to Pending");
-                acp::RequestPermissionOutcome::Cancelled
+                schema::RequestPermissionOutcome::Cancelled
             }
         };
 
@@ -229,124 +280,18 @@ impl acp::Client for AcpClient {
             status: status.clone(),
         }));
 
-        Ok(acp::RequestPermissionResponse::new(outcome))
+        Ok(schema::RequestPermissionResponse::new(outcome))
     }
 
-    async fn session_notification(&self, args: acp::SessionNotification) -> Result<(), acp::Error> {
-        self.processed_notifications.fetch_add(1, Ordering::AcqRel);
-        self.notification_processed.notify_one();
-        if self.replaying_history.load(Ordering::Acquire) {
-            self.replayed_notifications.fetch_add(1, Ordering::AcqRel);
-            self.replay_notification_processed.notify_one();
-            return Ok(());
-        }
-
-        match &args.update {
-            acp::SessionUpdate::AgentMessageChunk(chunk) => {
-                let has_content = match &chunk.content {
-                    acp::ContentBlock::Text(text) => !text.text.trim().is_empty(),
-                    _ => true,
-                };
-                if has_content {
-                    self.final_message_after_tool.store(true, Ordering::Release);
-                }
-            }
-            acp::SessionUpdate::ToolCall(_) => {
-                self.turn_had_tools.store(true, Ordering::Release);
-                self.final_message_after_tool
-                    .store(false, Ordering::Release);
-            }
-            _ => {}
-        }
-
-        // Convert to typed events
-        let event = match args.update {
-            acp::SessionUpdate::AgentMessageChunk(chunk) => Some(AcpEvent::Message(chunk.content)),
-            acp::SessionUpdate::AgentThoughtChunk(chunk) => Some(AcpEvent::Thought(chunk.content)),
-            acp::SessionUpdate::ToolCall(tc) => Some(AcpEvent::ToolCall(tc)),
-            acp::SessionUpdate::ToolCallUpdate(update) => Some(AcpEvent::ToolUpdate(update)),
-            acp::SessionUpdate::Plan(plan) => Some(AcpEvent::Plan(plan)),
-            _ => Some(AcpEvent::Other(args)),
-        };
-
-        if let Some(event) = event {
-            self.send_event(event);
-        }
-
-        Ok(())
-    }
-
-    // File system operations - not implemented as we don't expose FS
-    async fn write_text_file(
-        &self,
-        _args: acp::WriteTextFileRequest,
-    ) -> Result<acp::WriteTextFileResponse, acp::Error> {
-        Err(acp::Error::method_not_found())
-    }
-
-    async fn read_text_file(
-        &self,
-        _args: acp::ReadTextFileRequest,
-    ) -> Result<acp::ReadTextFileResponse, acp::Error> {
-        Err(acp::Error::method_not_found())
-    }
-
-    // Terminal operations - not implemented
-    async fn create_terminal(
-        &self,
-        _args: acp::CreateTerminalRequest,
-    ) -> Result<acp::CreateTerminalResponse, acp::Error> {
-        Err(acp::Error::method_not_found())
-    }
-
-    async fn terminal_output(
-        &self,
-        _args: acp::TerminalOutputRequest,
-    ) -> Result<acp::TerminalOutputResponse, acp::Error> {
-        Err(acp::Error::method_not_found())
-    }
-
-    async fn release_terminal(
-        &self,
-        _args: acp::ReleaseTerminalRequest,
-    ) -> Result<acp::ReleaseTerminalResponse, acp::Error> {
-        Err(acp::Error::method_not_found())
-    }
-
-    async fn wait_for_terminal_exit(
-        &self,
-        _args: acp::WaitForTerminalExitRequest,
-    ) -> Result<acp::WaitForTerminalExitResponse, acp::Error> {
-        Err(acp::Error::method_not_found())
-    }
-
-    async fn kill_terminal_command(
-        &self,
-        _args: acp::KillTerminalCommandRequest,
-    ) -> Result<acp::KillTerminalCommandResponse, acp::Error> {
-        Err(acp::Error::method_not_found())
-    }
-
-    // Extension methods
-    async fn ext_method(&self, _args: acp::ExtRequest) -> Result<acp::ExtResponse, acp::Error> {
-        Err(acp::Error::method_not_found())
-    }
-
-    async fn ext_notification(&self, _args: acp::ExtNotification) -> Result<(), acp::Error> {
-        Ok(())
-    }
-}
-
-impl AcpClient {
     fn handle_approval_error(
         &self,
         err: ExecutorApprovalError,
         tool_call_id: &str,
-    ) -> Result<acp::RequestPermissionResponse, acp::Error> {
+    ) -> Result<schema::RequestPermissionResponse, acp::Error> {
         if let ExecutorApprovalError::Cancelled = err {
             debug!("ACP approval cancelled for tool_call_id={}", tool_call_id);
-            Ok(acp::RequestPermissionResponse::new(
-                acp::RequestPermissionOutcome::Cancelled,
+            Ok(schema::RequestPermissionResponse::new(
+                schema::RequestPermissionOutcome::Cancelled,
             ))
         } else {
             tracing::error!(
@@ -368,50 +313,44 @@ mod tests {
 
     #[tokio::test]
     async fn final_message_ignores_whitespace_and_replayed_history() {
-        use acp::Client;
         let (tx, _rx) = mpsc::unbounded_channel();
         let client = AcpClient::new(tx, None, CancellationToken::new());
         client
-            .session_notification(notification("  "))
-            .await
+            .handle_session_notification(notification("  "))
             .unwrap();
         assert!(!client.has_final_message());
         client
-            .session_notification(notification("Finished"))
-            .await
+            .handle_session_notification(notification("Finished"))
             .unwrap();
         assert!(client.has_final_message());
         client.reset_turn_message();
         client.set_history_replay(true);
         client
-            .session_notification(notification("Old response"))
-            .await
+            .handle_session_notification(notification("Old response"))
             .unwrap();
         assert!(!client.has_final_message());
     }
 
     #[tokio::test]
     async fn late_tool_updates_preserve_final_response() {
-        use acp::Client;
         let (tx, _rx) = mpsc::unbounded_channel();
         let client = AcpClient::new(tx, None, CancellationToken::new());
-        let tool: acp::SessionNotification = serde_json::from_value(serde_json::json!({
+        let tool: schema::SessionNotification = serde_json::from_value(serde_json::json!({
             "sessionId": "session",
             "update": {"sessionUpdate": "tool_call", "toolCallId": "tool", "title": "test"}
         }))
         .unwrap();
-        client.session_notification(tool).await.unwrap();
+        client.handle_session_notification(tool).unwrap();
         assert!(client.turn_had_tools());
         assert!(!client.has_final_message());
         client
-            .session_notification(notification("Done"))
-            .await
+            .handle_session_notification(notification("Done"))
             .unwrap();
         let update = serde_json::from_value(serde_json::json!({
             "sessionId": "session",
             "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tool", "status": "completed"}
         })).unwrap();
-        client.session_notification(update).await.unwrap();
+        client.handle_session_notification(update).unwrap();
         assert!(client.has_final_message());
         client.drain_notifications(3).await;
         client.reset_turn_message();
@@ -419,12 +358,12 @@ mod tests {
         assert!(!client.has_final_message());
     }
 
-    fn notification(text: &str) -> acp::SessionNotification {
-        acp::SessionNotification::new(
+    fn notification(text: &str) -> schema::SessionNotification {
+        schema::SessionNotification::new(
             "session",
-            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
-                acp::TextContent::new(text),
-            ))),
+            schema::SessionUpdate::AgentMessageChunk(schema::ContentChunk::new(
+                schema::ContentBlock::Text(schema::TextContent::new(text)),
+            )),
         )
     }
 
@@ -434,18 +373,18 @@ mod tests {
         let client = AcpClient::new(event_tx, None, CancellationToken::new());
 
         client.set_history_replay(true);
-        acp::Client::session_notification(&client, notification("old"))
-            .await
+        client
+            .handle_session_notification(notification("old"))
             .unwrap();
         assert!(event_rx.try_recv().is_err());
 
         client.set_history_replay(false);
-        acp::Client::session_notification(&client, notification("new"))
-            .await
+        client
+            .handle_session_notification(notification("new"))
             .unwrap();
         assert!(matches!(
             event_rx.recv().await,
-            Some(AcpEvent::Message(acp::ContentBlock::Text(content))) if content.text == "new"
+            Some(AcpEvent::Message(schema::ContentBlock::Text(content))) if content.text == "new"
         ));
     }
 }

@@ -2,16 +2,21 @@ pub mod background_tasks;
 pub mod client;
 pub mod harness;
 pub mod normalize_logs;
+pub mod peer;
+pub mod probe;
 pub mod session;
 pub mod session_activity;
 
 use std::{fmt::Display, str::FromStr};
 
+use agent_client_protocol::v1::schema;
 pub use client::AcpClient;
 pub use harness::{
     AcpAgentHarness, UNRESPONSIVE_AGENT_RESTART_PROMPT, is_unresponsive_agent_restart_prompt,
 };
 pub use normalize_logs::*;
+pub use peer::AcpPeer;
+pub use probe::{AcpSessionDefaults, probe_session_defaults};
 use serde::{Deserialize, Serialize};
 pub use session::SessionManager;
 pub use session_activity::{IdleWait, SessionActivity};
@@ -22,14 +27,14 @@ use workspace_utils::approvals::ApprovalStatus;
 pub enum AcpEvent {
     User(String),
     SessionStart(String),
-    Message(agent_client_protocol::ContentBlock),
-    Thought(agent_client_protocol::ContentBlock),
-    ToolCall(agent_client_protocol::ToolCall),
-    ToolUpdate(agent_client_protocol::ToolCallUpdate),
-    Plan(agent_client_protocol::Plan),
-    AvailableCommands(Vec<agent_client_protocol::AvailableCommand>),
-    CurrentMode(agent_client_protocol::SessionModeId),
-    RequestPermission(agent_client_protocol::RequestPermissionRequest),
+    Message(schema::ContentBlock),
+    Thought(schema::ContentBlock),
+    ToolCall(schema::ToolCall),
+    ToolUpdate(schema::ToolCallUpdate),
+    Plan(schema::Plan),
+    AvailableCommands(Vec<schema::AvailableCommand>),
+    CurrentMode(schema::SessionModeId),
+    RequestPermission(schema::RequestPermissionRequest),
     ApprovalRequested {
         tool_call_id: String,
         approval_id: String,
@@ -39,7 +44,7 @@ pub enum AcpEvent {
     /// Informational message from vibe-kanban itself, shown as a system message.
     Notice(String),
     Done(String),
-    Other(agent_client_protocol::SessionNotification),
+    Other(schema::SessionNotification),
 }
 
 impl Display for AcpEvent {

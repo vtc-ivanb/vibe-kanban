@@ -727,7 +727,17 @@ auto_approve: boolean,
  */
 auto_compact: boolean, base_command_override?: string | null, additional_params?: Array<string> | null, env?: { [key in string]?: string } | null, };
 
-export type QwenCode = { append_prompt: AppendPrompt, model?: string | null, agent?: string | null, yolo?: boolean | null, base_command_override?: string | null, additional_params?: Array<string> | null, env?: { [key in string]?: string } | null, };
+export type QwenCode = { append_prompt: AppendPrompt, model?: string | null, agent?: string | null, 
+/**
+ * Reasoning effort for the session, sent once the session exists because
+ * Qwen Code has no command-line flag for it.
+ */
+reasoning_effort?: string | null, 
+/**
+ * Ask for Qwen's plan mode. Selected automatically when the executor's
+ * permission policy is `Plan`.
+ */
+plan_mode?: boolean | null, yolo?: boolean | null, base_command_override?: string | null, additional_params?: Array<string> | null, env?: { [key in string]?: string } | null, };
 
 export type Grok = { append_prompt: AppendPrompt, model?: string | null, reasoning_effort?: string | null, always_approve?: boolean | null, base_command_override?: string | null, additional_params?: Array<string> | null, env?: { [key in string]?: string } | null, };
 

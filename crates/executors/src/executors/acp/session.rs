@@ -6,6 +6,8 @@ use std::{
     str::FromStr,
 };
 
+use agent_client_protocol::v1::schema as acp;
+
 use crate::executors::acp::AcpEvent;
 
 const RESUME_HISTORY_MAX_BYTES: usize = 256 * 1024;
@@ -151,7 +153,7 @@ impl SessionManager {
                 return serde_json::to_string(&serde_json::json!({"user": prompt})).ok();
             }
             AcpEvent::Message(ref content) | AcpEvent::Thought(ref content) => {
-                if let agent_client_protocol::ContentBlock::Text(text) = content {
+                if let acp::ContentBlock::Text(text) = content {
                     // Special simplification for pure text messages
                     let key = if let AcpEvent::Message(_) = event {
                         "assistant"

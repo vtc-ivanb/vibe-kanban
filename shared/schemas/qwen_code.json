@@ -23,6 +23,20 @@
         "null"
       ]
     },
+    "reasoning_effort": {
+      "description": "Reasoning effort for the session, sent once the session exists because\nQwen Code has no command-line flag for it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "plan_mode": {
+      "description": "Ask for Qwen's plan mode. Selected automatically when the executor's\npermission policy is `Plan`.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "yolo": {
       "type": [
         "boolean",

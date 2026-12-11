@@ -1,13 +1,13 @@
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
-    rc::Rc,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-use agent_client_protocol as proto;
-use agent_client_protocol::Agent as _;
+use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as proto;
 use command_group::AsyncGroupChild;
 use futures::StreamExt;
 use tokio::{
@@ -28,6 +28,7 @@ use workspace_utils::{
 use super::{
     AcpClient, SessionManager,
     background_tasks::{self, AfterTurn, BackgroundTaskTracker, StdoutObserver, WaitPolicy},
+    peer::{AcpPeer, SessionPeer},
     session_activity::{IdleWait, SessionActivity},
 };
 use crate::{
@@ -42,6 +43,9 @@ pub struct AcpAgentHarness {
     session_namespace: String,
     model: Option<String>,
     mode: Option<String>,
+    /// Session configuration options applied after the session is created,
+    /// as `(configId, value)` pairs (ACP `session/set_config_option`).
+    config_options: Vec<(String, String)>,
     wait_for_background_tasks: bool,
     retry_unanswered_prompts: bool,
     session_activity_home: Option<PathBuf>,
@@ -61,6 +65,7 @@ impl AcpAgentHarness {
             session_namespace: "gemini_sessions".to_string(),
             model: None,
             mode: None,
+            config_options: Vec::new(),
             wait_for_background_tasks: false,
             retry_unanswered_prompts: false,
             session_activity_home: None,
@@ -73,6 +78,7 @@ impl AcpAgentHarness {
             session_namespace: namespace.into(),
             model: None,
             mode: None,
+            config_options: Vec::new(),
             wait_for_background_tasks: false,
             retry_unanswered_prompts: false,
             session_activity_home: None,
@@ -86,6 +92,18 @@ impl AcpAgentHarness {
 
     pub fn with_mode(mut self, mode: impl Into<String>) -> Self {
         self.mode = Some(mode.into());
+        self
+    }
+
+    /// Select a session configuration option once the session exists, for
+    /// agents that expose choices such as reasoning effort over ACP instead of
+    /// a command-line flag.
+    pub fn with_config_option(
+        mut self,
+        config_id: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.config_options.push((config_id.into(), value.into()));
         self
     }
 
@@ -166,6 +184,7 @@ impl AcpAgentHarness {
             self.session_namespace.clone(),
             self.model.clone(),
             self.mode.clone(),
+            self.config_options.clone(),
             self.wait_for_background_tasks,
             self.retry_unanswered_prompts,
             self.session_activity_home.clone(),
@@ -224,6 +243,7 @@ impl AcpAgentHarness {
             self.session_namespace.clone(),
             self.model.clone(),
             self.mode.clone(),
+            self.config_options.clone(),
             self.wait_for_background_tasks,
             self.retry_unanswered_prompts,
             self.session_activity_home.clone(),
@@ -250,6 +270,7 @@ impl AcpAgentHarness {
         session_namespace: String,
         model: Option<String>,
         mode: Option<String>,
+        config_options: Vec<(String, String)>,
         wait_for_background_tasks: bool,
         retry_unanswered_prompts: bool,
         session_activity_home: Option<PathBuf>,
@@ -357,214 +378,284 @@ impl AcpAgentHarness {
             }
         });
 
-        let mut exit_signal_tx = exit_signal;
+        let exit_signal_tx: ExitSignal = Arc::new(std::sync::Mutex::new(exit_signal));
 
-        // Run ACP client in a LocalSet
-        tokio::task::spawn_blocking(move || {
+        let exit_signal_for_supervisor = exit_signal_tx.clone();
+        let session_task = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("build runtime");
 
             rt.block_on(async move {
-                let local = tokio::task::LocalSet::new();
-                local
-                    .run_until(async move {
-                        // Create event and raw channels
-                        // Typed events available for future use; raw lines forwarded and persisted
-                        let (event_tx, mut event_rx) =
-                            mpsc::unbounded_channel::<crate::executors::acp::AcpEvent>();
+                // Typed events available for future use; raw lines forwarded and persisted
+                let (event_tx, mut event_rx) =
+                    mpsc::unbounded_channel::<crate::executors::acp::AcpEvent>();
 
-                        // Create session manager
-                        let session_manager = match SessionManager::new(session_namespace) {
-                            Ok(sm) => sm,
-                            Err(e) => {
-                                error!("Failed to create session manager: {}", e);
-                                return;
-                            }
-                        };
-                        let session_manager = std::sync::Arc::new(session_manager);
-
-                        // Create ACP client with approvals support
-                        let client =
-                            AcpClient::new(event_tx.clone(), approvals.clone(), cancel.clone());
-                        let client_feedback_handle = client.clone();
-
-                        client.record_user_prompt_event(&prompt);
-
-                        // Set up connection
-                        let (conn, io_fut) =
-                            proto::ClientSideConnection::new(client, outgoing, incoming, |fut| {
-                                tokio::task::spawn_local(fut);
-                            });
-                        let conn = Rc::new(conn);
-
-                        // Drive I/O
-                        let io_handle = tokio::task::spawn_local(async move {
-                            let _ = io_fut.await;
-                        });
-
-                        let initialize_response = match conn
-                            .initialize(proto::InitializeRequest::new(proto::ProtocolVersion::V1))
-                            .await
-                        {
-                            Ok(response) => response,
-                            Err(e) => {
-                                report_startup_failure(
-                                    &log_tx,
-                                    &mut exit_signal_tx,
-                                    "initialize",
-                                    &e,
-                                );
-                                return;
-                            }
-                        };
-
-                        let SessionSetup {
-                            acp_session_id,
-                            display_session_id,
-                            prompt_to_send,
-                        } = match establish_session(
-                            &conn,
-                            &session_manager,
-                            &cwd,
-                            existing_session,
-                            reset_to_message_id.as_deref(),
-                            &prompt,
-                            initialize_response.agent_capabilities.load_session,
-                            Some(replay_tracker.clone()),
-                            &client_feedback_handle,
-                        )
-                        .await
-                        {
-                            Ok(session) => session,
-                            Err(e) => {
-                                report_startup_failure(
-                                    &log_tx,
-                                    &mut exit_signal_tx,
-                                    "create session",
-                                    &e,
-                                );
-                                return;
-                            }
-                        };
-
-                        // Emit session ID
-                        let _ = log_tx
-                            .send(AcpEvent::SessionStart(display_session_id.clone()).to_string());
-
-                        if let Some(model) = model.clone() {
-                            match conn
-                                .set_session_model(proto::SetSessionModelRequest::new(
-                                    proto::SessionId::new(acp_session_id.clone()),
-                                    model,
-                                ))
-                                .await
-                            {
-                                Ok(_) => {}
-                                Err(e) => error!("Failed to set session model: {}", e),
-                            }
+                // Create session manager
+                let session_manager = match SessionManager::new(session_namespace) {
+                    Ok(sm) => sm,
+                    Err(e) => {
+                        error!("Failed to create session manager: {}", e);
+                        // Nothing else will report completion on this path.
+                        if let Some(tx) = take_exit_signal(&exit_signal_tx) {
+                            let _ = tx.send(ExecutorExitResult::Failure);
                         }
+                        return;
+                    }
+                };
+                let session_manager = std::sync::Arc::new(session_manager);
 
-                        if let Some(mode) = mode.clone() {
-                            match conn
-                                .set_session_mode(proto::SetSessionModeRequest::new(
-                                    proto::SessionId::new(acp_session_id.clone()),
-                                    mode,
-                                ))
-                                .await
+                // Create ACP client with approvals support
+                let client = AcpClient::new(event_tx, approvals.clone(), cancel.clone());
+
+                // The forwarder needs the session id, which only exists once the
+                // session is created; events queue in the channel until then.
+                let (session_info_tx, session_info_rx) =
+                    tokio::sync::oneshot::channel::<(AcpPeer, String, String)>();
+                let forwarder = {
+                    let app_tx = log_tx.clone();
+                    let session_manager = session_manager.clone();
+                    tokio::spawn(async move {
+                        let Ok((peer, display_session_id, acp_session_id)) = session_info_rx.await
+                        else {
+                            return;
+                        };
+                        while let Some(event) = event_rx.recv().await {
+                            if let AcpEvent::ApprovalResponse(resp) = &event
+                                && let ApprovalStatus::Denied {
+                                    reason: Some(reason),
+                                } = &resp.status
+                                && !reason.trim().is_empty()
                             {
-                                Ok(_) => {}
-                                Err(e) => error!("Failed to set session mode: {}", e),
+                                let _ = peer.cancel(&proto::SessionId::new(
+                                    acp_session_id.clone(),
+                                ));
                             }
-                        }
 
-                        // Start raw event forwarder and persistence
-                        let app_tx_clone = log_tx.clone();
-                        let sess_id_for_writer = display_session_id.clone();
-                        let sm_for_writer = session_manager.clone();
-                        let conn_for_cancel = conn.clone();
-                        let acp_session_id_for_cancel = acp_session_id.clone();
-                        tokio::task::spawn_local(async move {
-                            while let Some(event) = event_rx.recv().await {
-                                if let AcpEvent::ApprovalResponse(resp) = &event
-                                    && let ApprovalStatus::Denied {
-                                        reason: Some(reason),
-                                    } = &resp.status
-                                    && !reason.trim().is_empty()
-                                {
-                                    let _ = conn_for_cancel
-                                        .cancel(proto::CancelNotification::new(
-                                            proto::SessionId::new(
-                                                acp_session_id_for_cancel.clone(),
-                                            ),
-                                        ))
-                                        .await;
+                            let line = event.to_string();
+                            // Forward to stdout
+                            let _ = app_tx.send(line.clone());
+                            // Persist to session file
+                            let _ = session_manager.append_raw_line(&display_session_id, &line);
+                        }
+                    })
+                };
+
+                let notification_client = client.clone();
+                let request_client = client.clone();
+                let exit_signal_for_session = exit_signal_tx.clone();
+                let result = acp::Client
+                    .v1()
+                    .name("vibe-kanban")
+                    .on_receive_notification(
+                        async move |notification: proto::SessionNotification, _cx| {
+                            notification_client.handle_session_notification(notification)
+                        },
+                        agent_client_protocol::on_receive_notification!(),
+                    )
+                    .on_receive_request(
+                        async move |request: proto::RequestPermissionRequest, responder, cx| {
+                            let client = request_client.clone();
+                            // Answering waits for the user, so keep it out of
+                            // the dispatch loop.
+                            cx.spawn(async move {
+                                match client.request_permission(request).await {
+                                    Ok(response) => responder.respond(response),
+                                    Err(e) => responder.respond_with_error(e),
                                 }
+                            })?;
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .connect_with(
+                        acp::ByteStreams::new(outgoing, incoming),
+                        async move |connection: acp::v1::ConnectionTo<acp::Agent>| {
+                            let peer = AcpPeer::new(connection);
+                            client.record_user_prompt_event(&prompt);
 
-                                let line = event.to_string();
-                                // Forward to stdout
-                                let _ = app_tx_clone.send(line.clone());
-                                // Persist to session file
-                                let _ = sm_for_writer.append_raw_line(&sess_id_for_writer, &line);
-                            }
-                        });
-
-                        let session_activity = session_activity_home.as_ref().map(|home| {
-                            SessionActivity::new(home.clone(), acp_session_id.clone(), cwd.clone())
-                        });
-
-                        let unanswered_prompt_retry_delays: &[Duration] =
-                            if retry_unanswered_prompts {
-                                &UNANSWERED_PROMPT_RETRY_DELAYS
-                            } else {
-                                &[]
+                            let Some(initialize_response) =
+                                unless_cancelled(&cancel, peer.initialize()).await
+                            else {
+                                return finish_cancelled(&exit_signal_for_session);
                             };
-                        // A process started to recover from an unresponsive agent
-                        // must not ask for another restart; the cap is one.
-                        let restart_on_exhaustion =
-                            restart_on_exhaustion(retry_unanswered_prompts, &prompt);
-                        let outcome = PromptLoop {
-                            conn: &*conn,
-                            client: &client_feedback_handle,
-                            replay_tracker: &replay_tracker,
-                            log_tx: &log_tx,
-                            cancel: &cancel,
-                            session_id: &acp_session_id,
-                            background_tasks: background_tasks.as_ref(),
-                            session_activity: session_activity.as_ref(),
-                            agent_pid,
-                            unanswered_prompt_retry_delays,
-                            restart_on_exhaustion,
-                        }
-                        .run(prompt_to_send)
-                        .await;
+                            let initialize_response = match initialize_response {
+                                Ok(response) => response,
+                                Err(e) => {
+                                    report_startup_failure(
+                                        &log_tx,
+                                        &exit_signal_for_session,
+                                        "initialize",
+                                        &e,
+                                    );
+                                    return Ok(());
+                                }
+                            };
 
-                        // Cancel session work before cleanup so the agent cannot keep
-                        // starting background tasks while their process groups are stopped.
-                        let _ = conn
-                            .cancel(proto::CancelNotification::new(proto::SessionId::new(
+                            let Some(session) = unless_cancelled(
+                                &cancel,
+                                establish_session(
+                                    &peer,
+                                    &session_manager,
+                                    &cwd,
+                                    existing_session,
+                                    reset_to_message_id.as_deref(),
+                                    &prompt,
+                                    initialize_response.agent_capabilities.load_session,
+                                    Some(replay_tracker.clone()),
+                                    &client,
+                                ),
+                            )
+                            .await
+                            else {
+                                return finish_cancelled(&exit_signal_for_session);
+                            };
+                            let SessionSetup {
                                 acp_session_id,
-                            )))
+                                display_session_id,
+                                prompt_to_send,
+                            } = match session {
+                                Ok(session) => session,
+                                Err(e) => {
+                                    report_startup_failure(
+                                        &log_tx,
+                                        &exit_signal_for_session,
+                                        "create session",
+                                        &e,
+                                    );
+                                    return Ok(());
+                                }
+                            };
+
+                            // Emit session ID
+                            let _ = log_tx.send(
+                                AcpEvent::SessionStart(display_session_id.clone()).to_string(),
+                            );
+
+                            let session_id = proto::SessionId::new(acp_session_id.clone());
+                            if let Some(model) = model.clone() {
+                                let Some(result) =
+                                    unless_cancelled(&cancel, peer.set_model(&session_id, &model))
+                                        .await
+                                else {
+                                    return finish_cancelled(&exit_signal_for_session);
+                                };
+                                if let Err(e) = result {
+                                    error!("Failed to set session model: {}", e);
+                                }
+                            }
+                            if let Some(mode) = mode.clone() {
+                                let Some(result) =
+                                    unless_cancelled(&cancel, peer.set_mode(&session_id, &mode))
+                                        .await
+                                else {
+                                    return finish_cancelled(&exit_signal_for_session);
+                                };
+                                if let Err(e) = result {
+                                    error!("Failed to set session mode: {}", e);
+                                }
+                            }
+
+                            // Choices the agent only exposes inside a session,
+                            // such as reasoning effort. A rejected value leaves
+                            // the agent on its default, which is preferable to
+                            // failing the turn.
+                            for (config_id, value) in config_options {
+                                let Some(result) = unless_cancelled(
+                                    &cancel,
+                                    peer.set_config_option(&session_id, &config_id, &value),
+                                )
+                                .await
+                                else {
+                                    return finish_cancelled(&exit_signal_for_session);
+                                };
+                                if let Err(e) = result {
+                                    error!(
+                                        "Failed to set session config option {config_id}={value}: {e}"
+                                    );
+                                }
+                            }
+
+                            let _ = session_info_tx.send((
+                                peer.clone(),
+                                display_session_id.clone(),
+                                acp_session_id.clone(),
+                            ));
+
+                            let session_activity = session_activity_home.as_ref().map(|home| {
+                                SessionActivity::new(
+                                    home.clone(),
+                                    acp_session_id.clone(),
+                                    cwd.clone(),
+                                )
+                            });
+
+                            let unanswered_prompt_retry_delays: &[Duration] =
+                                if retry_unanswered_prompts {
+                                    &UNANSWERED_PROMPT_RETRY_DELAYS
+                                } else {
+                                    &[]
+                                };
+                            // A process started to recover from an unresponsive
+                            // agent must not ask for another restart; the cap is one.
+                            let restart_on_exhaustion =
+                                restart_on_exhaustion(retry_unanswered_prompts, &prompt);
+                            let outcome = PromptLoop {
+                                conn: &peer,
+                                client: &client,
+                                replay_tracker: &replay_tracker,
+                                log_tx: &log_tx,
+                                cancel: &cancel,
+                                session_id: &acp_session_id,
+                                background_tasks: background_tasks.as_ref(),
+                                session_activity: session_activity.as_ref(),
+                                agent_pid,
+                                unanswered_prompt_retry_delays,
+                                restart_on_exhaustion,
+                            }
+                            .run(prompt_to_send)
                             .await;
 
-                        if let Some(tracker) = &background_tasks {
-                            background_tasks::stop_background_tasks(tracker, agent_pid).await;
-                        }
+                            // Cancel session work before cleanup so the agent cannot keep
+                            // starting background tasks while their process groups are stopped.
+                            let _ = peer.cancel(&session_id);
 
-                        // Notify container of completion
-                        if let Some(tx) = exit_signal_tx.take() {
-                            let _ = tx.send(outcome.exit_result(&display_session_id));
-                        }
+                            if let Some(tracker) = &background_tasks {
+                                background_tasks::stop_background_tasks(tracker, agent_pid).await;
+                            }
 
-                        // Cleanup
-                        drop(conn);
-                        let _ = shutdown_tx.send(true);
-                        let _ = io_handle.await;
-                        drop(log_tx);
-                    })
+                            // Notify container of completion
+                            if let Some(tx) = take_exit_signal(&exit_signal_for_session) {
+                                let _ = tx.send(outcome.exit_result(&display_session_id));
+                            }
+
+                            Ok(())
+                        },
+                    )
                     .await;
+
+                if let Err(e) = result {
+                    tracing::debug!("ACP connection ended: {e}");
+                    if let Some(tx) = take_exit_signal(&exit_signal_tx) {
+                        let _ = tx.send(ExecutorExitResult::Failure);
+                    }
+                }
+
+                let _ = shutdown_tx.send(true);
+                let _ = forwarder.await;
             });
+        });
+
+        // A panic in the session task would otherwise leave the execution
+        // waiting for a completion that never arrives.
+        tokio::spawn(async move {
+            if let Err(e) = session_task.await {
+                error!("ACP session task failed: {e}");
+                if let Some(tx) = take_exit_signal(&exit_signal_for_supervisor) {
+                    let _ = tx.send(ExecutorExitResult::Failure);
+                }
+            }
         });
 
         Ok(())
@@ -575,6 +666,41 @@ struct SessionSetup {
     acp_session_id: String,
     display_session_id: String,
     prompt_to_send: String,
+}
+
+/// Completion signal shared with the connection driver, so a transport
+/// failure outside the session work can still fail the execution.
+type ExitSignal = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<ExecutorExitResult>>>>;
+
+fn take_exit_signal(
+    signal: &ExitSignal,
+) -> Option<tokio::sync::oneshot::Sender<ExecutorExitResult>> {
+    signal
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+/// Resolves to `None` if the execution is cancelled while `future` is pending,
+/// so startup cannot outlive a stop request.
+async fn unless_cancelled<T>(
+    cancel: &CancellationToken,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        _ = cancel.cancelled() => None,
+        value = future => Some(value),
+    }
+}
+
+/// Completion for a run cancelled before the prompt loop started. A cancelled
+/// execution counts as completed elsewhere in the harness.
+fn finish_cancelled(exit_signal: &ExitSignal) -> Result<(), acp::Error> {
+    tracing::debug!("ACP execution cancelled before the prompt loop");
+    if let Some(tx) = take_exit_signal(exit_signal) {
+        let _ = tx.send(ExecutorExitResult::Success);
+    }
+    Ok(())
 }
 
 /// Pauses before resending a prompt the agent left unanswered, one per retry.
@@ -665,8 +791,8 @@ impl PromptOutcome {
 }
 
 /// Sends prompts until a turn ends with nothing left to follow up on.
-struct PromptLoop<'a, A> {
-    conn: &'a A,
+struct PromptLoop<'a, P> {
+    conn: &'a P,
     client: &'a AcpClient,
     replay_tracker: &'a ProtocolReplayTracker,
     log_tx: &'a mpsc::UnboundedSender<String>,
@@ -683,7 +809,7 @@ struct PromptLoop<'a, A> {
     restart_on_exhaustion: bool,
 }
 
-impl<A: proto::Agent> PromptLoop<'_, A> {
+impl<P: SessionPeer> PromptLoop<'_, P> {
     fn request(&self, text: impl Into<String>) -> proto::PromptRequest {
         proto::PromptRequest::new(
             proto::SessionId::new(self.session_id.to_string()),
@@ -769,10 +895,10 @@ impl<A: proto::Agent> PromptLoop<'_, A> {
                 }
                 Err(e) => {
                     tracing::debug!("error {} {e} {:?}", e.code, e.data);
-                    if e.code == agent_client_protocol::ErrorCode::INTERNAL_ERROR.code
+                    if e.code == agent_client_protocol::ErrorCode::INTERNAL_ERROR
                         && e.data
                             .as_ref()
-                            .is_some_and(|d| d == "server shut down unexpectedly")
+                            .is_some_and(|d| d.as_str() == Some("server shut down unexpectedly"))
                     {
                         tracing::debug!("ACP server killed");
                     } else {
@@ -1036,7 +1162,7 @@ impl HistoryReplayGuard {
         }
     }
 
-    async fn finish<T>(self, result: Result<T, proto::Error>) -> Result<T, proto::Error> {
+    async fn finish<T>(self, result: Result<T, acp::Error>) -> Result<T, acp::Error> {
         let expected = match self.tracker {
             Some(tracker) if result.is_ok() => tracker.wait_for_response().await,
             Some(tracker) => tracker.replayed_after_response().unwrap_or(0),
@@ -1048,8 +1174,9 @@ impl HistoryReplayGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn establish_session(
-    conn: &impl proto::Agent,
+    conn: &impl SessionPeer,
     session_manager: &SessionManager,
     cwd: &Path,
     existing_session: Option<String>,
@@ -1058,7 +1185,7 @@ async fn establish_session(
     native_resume_supported: bool,
     replay_tracker: Option<Arc<ProtocolReplayTracker>>,
     client: &AcpClient,
-) -> Result<SessionSetup, proto::Error> {
+) -> Result<SessionSetup, acp::Error> {
     if let Some(existing) = existing_session {
         let checkpoint = reset_to_message_id.unwrap_or(&existing);
         let display_session_id = uuid::Uuid::new_v4().to_string();
@@ -1151,14 +1278,14 @@ async fn establish_session(
 
 fn report_startup_failure(
     log_tx: &mpsc::UnboundedSender<String>,
-    exit_signal: &mut Option<tokio::sync::oneshot::Sender<ExecutorExitResult>>,
+    exit_signal: &ExitSignal,
     operation: &str,
-    error: &proto::Error,
+    error: &acp::Error,
 ) {
     let message = format!("Failed to {operation}: {error}");
     error!("{message}");
     let _ = log_tx.send(AcpEvent::Error(message).to_string());
-    if let Some(tx) = exit_signal.take() {
+    if let Some(tx) = take_exit_signal(exit_signal) {
         let _ = tx.send(ExecutorExitResult::Failure);
     }
 }
@@ -1168,6 +1295,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::executors::acp::peer::SessionPeer;
 
     #[derive(Default)]
     struct FakeAgent {
@@ -1176,26 +1304,11 @@ mod tests {
         fail_load: bool,
     }
 
-    #[async_trait::async_trait(?Send)]
-    impl proto::Agent for FakeAgent {
-        async fn initialize(
-            &self,
-            args: proto::InitializeRequest,
-        ) -> Result<proto::InitializeResponse, proto::Error> {
-            Ok(proto::InitializeResponse::new(args.protocol_version))
-        }
-
-        async fn authenticate(
-            &self,
-            _args: proto::AuthenticateRequest,
-        ) -> Result<proto::AuthenticateResponse, proto::Error> {
-            Ok(proto::AuthenticateResponse::default())
-        }
-
+    impl SessionPeer for FakeAgent {
         async fn new_session(
             &self,
             args: proto::NewSessionRequest,
-        ) -> Result<proto::NewSessionResponse, proto::Error> {
+        ) -> Result<proto::NewSessionResponse, acp::Error> {
             self.new_session_requests.lock().unwrap().push(args);
             Ok(proto::NewSessionResponse::new("fallback-native-id"))
         }
@@ -1203,10 +1316,10 @@ mod tests {
         async fn load_session(
             &self,
             args: proto::LoadSessionRequest,
-        ) -> Result<proto::LoadSessionResponse, proto::Error> {
+        ) -> Result<proto::LoadSessionResponse, acp::Error> {
             self.load_session_requests.lock().unwrap().push(args);
             if self.fail_load {
-                Err(proto::Error::invalid_request())
+                Err(acp::Error::invalid_request())
             } else {
                 Ok(proto::LoadSessionResponse::new())
             }
@@ -1215,12 +1328,8 @@ mod tests {
         async fn prompt(
             &self,
             _args: proto::PromptRequest,
-        ) -> Result<proto::PromptResponse, proto::Error> {
+        ) -> Result<proto::PromptResponse, acp::Error> {
             Ok(proto::PromptResponse::new(proto::StopReason::EndTurn))
-        }
-
-        async fn cancel(&self, _args: proto::CancelNotification) -> Result<(), proto::Error> {
-            Ok(())
         }
     }
 
@@ -1267,6 +1376,53 @@ mod tests {
     fn client() -> AcpClient {
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         AcpClient::new(event_tx, None, CancellationToken::new())
+    }
+
+    /// Drive a real v1 client connection over an in-memory duplex, so tests
+    /// exercise the same dispatch path the agent traffic takes.
+    async fn connect_test_peer(
+        client: AcpClient,
+        outgoing: impl futures::io::AsyncWrite + Send + 'static,
+        incoming: impl futures::io::AsyncRead + Send + 'static,
+    ) -> (AcpPeer, tokio::task::JoinHandle<()>) {
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let notification_client = client.clone();
+        let request_client = client.clone();
+        let handle = tokio::task::spawn_local(async move {
+            let _ = acp::Client
+                .v1()
+                .name("vibe-kanban-test")
+                .on_receive_notification(
+                    async move |notification: proto::SessionNotification, _cx| {
+                        notification_client.handle_session_notification(notification)
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_request(
+                    async move |request: proto::RequestPermissionRequest, responder, cx| {
+                        let client = request_client.clone();
+                        cx.spawn(async move {
+                            match client.request_permission(request).await {
+                                Ok(response) => responder.respond(response),
+                                Err(e) => responder.respond_with_error(e),
+                            }
+                        })?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_with(
+                    acp::ByteStreams::new(outgoing, incoming),
+                    async move |connection: acp::v1::ConnectionTo<acp::Agent>| {
+                        let _ = peer_tx.send(AcpPeer::new(connection));
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    },
+                )
+                .await;
+        });
+        let peer = peer_rx.await.expect("test connection should start");
+        (peer, handle)
     }
 
     async fn establish(
@@ -1462,15 +1618,12 @@ mod tests {
                 let agent_tracker = tracker.clone();
                 let (client_stream, agent_stream) = tokio::io::duplex(4096);
                 let (client_read, client_write) = tokio::io::split(client_stream);
-                let (conn, io) = proto::ClientSideConnection::new(
+                let (conn, io_handle) = connect_test_peer(
                     client.clone(),
                     client_write.compat_write(),
                     client_read.compat(),
-                    |fut| {
-                        tokio::task::spawn_local(fut);
-                    },
-                );
-                let io_handle = tokio::task::spawn_local(io);
+                )
+                .await;
                 let agent_handle = tokio::task::spawn_local(async move {
                     let mut agent_stream = BufReader::new(agent_stream);
                     let mut request = String::new();
@@ -1522,17 +1675,14 @@ mod tests {
                     .unwrap();
 
                 assert!(event_rx.try_recv().is_err());
-                proto::Client::session_notification(
-                    &client,
-                    proto::SessionNotification::new(
+                client
+                    .handle_session_notification(proto::SessionNotification::new(
                         "previous",
                         proto::SessionUpdate::AgentMessageChunk(proto::ContentChunk::new(
                             proto::ContentBlock::Text(proto::TextContent::new("new")),
                         )),
-                    ),
-                )
-                .await
-                .unwrap();
+                    ))
+                    .unwrap();
                 assert!(matches!(
                     event_rx.recv().await,
                     Some(AcpEvent::Message(proto::ContentBlock::Text(content))) if content.text == "new"
@@ -1557,15 +1707,12 @@ mod tests {
                 let agent_tracker = tracker.clone();
                 let (client_stream, agent_stream) = tokio::io::duplex(4096);
                 let (client_read, client_write) = tokio::io::split(client_stream);
-                let (conn, io) = proto::ClientSideConnection::new(
+                let (conn, io_handle) = connect_test_peer(
                     client.clone(),
                     client_write.compat_write(),
                     client_read.compat(),
-                    |fut| {
-                        tokio::task::spawn_local(fut);
-                    },
-                );
-                let io_handle = tokio::task::spawn_local(io);
+                )
+                .await;
                 let agent_handle = tokio::task::spawn_local(async move {
                     let mut agent_stream = BufReader::new(agent_stream);
                     let mut request = String::new();
@@ -1730,15 +1877,12 @@ mod tests {
                 let tracker = Arc::new(ProtocolReplayTracker::default());
                 let (client_stream, agent_stream) = tokio::io::duplex(64 * 1024);
                 let (client_read, client_write) = tokio::io::split(client_stream);
-                let (conn, io) = proto::ClientSideConnection::new(
+                let (conn, io_handle) = connect_test_peer(
                     client.clone(),
                     client_write.compat_write(),
                     client_read.compat(),
-                    |fut| {
-                        tokio::task::spawn_local(fut);
-                    },
-                );
-                let io_handle = tokio::task::spawn_local(io);
+                )
+                .await;
 
                 let prompts = Rc::new(RefCell::new(Vec::new()));
                 let agent_prompts = prompts.clone();
@@ -2459,12 +2603,12 @@ mod tests {
     async fn startup_failures_are_visible_and_fail_the_execution() {
         let (log_tx, mut log_rx) = mpsc::unbounded_channel();
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
-        let mut exit_signal = Some(exit_tx);
+        let exit_signal: ExitSignal = Arc::new(std::sync::Mutex::new(Some(exit_tx)));
         report_startup_failure(
             &log_tx,
-            &mut exit_signal,
+            &exit_signal,
             "create session",
-            &proto::Error::invalid_request(),
+            &acp::Error::invalid_request(),
         );
         assert!(matches!(
             exit_rx.await.unwrap(),
@@ -2474,6 +2618,6 @@ mod tests {
             log_rx.recv().await.unwrap().parse::<AcpEvent>().unwrap(),
             AcpEvent::Error(message) if message.contains("Failed to create session")
         ));
-        assert!(exit_signal.is_none());
+        assert!(take_exit_signal(&exit_signal).is_none());
     }
 }
