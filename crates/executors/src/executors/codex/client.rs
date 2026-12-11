@@ -5,22 +5,21 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use codex_app_server_protocol::{
     ClientInfo, ClientNotification, ClientRequest, CommandExecutionApprovalDecision,
     CommandExecutionRequestApprovalResponse, ConfigBatchWriteParams, ConfigEdit, ConfigReadParams,
-    ConfigReadResponse, ConfigWriteResponse, CurrentTimeReadResponse,
-    DynamicToolCallOutputContentItem, DynamicToolCallResponse, FileChangeApprovalDecision,
-    FileChangeRequestApprovalResponse, GetAccountParams, GetAccountRateLimitsResponse,
-    GetAccountResponse, InitializeCapabilities, InitializeParams, InitializeResponse,
-    ItemCompletedNotification, JSONRPCError, JSONRPCNotification, JSONRPCRequest, JSONRPCResponse,
-    ListMcpServerStatusParams, ListMcpServerStatusResponse, McpServerStatusDetail, ModelListParams,
-    ModelListResponse, RequestId, ReviewStartParams, ReviewStartResponse, ReviewTarget,
-    ServerRequest, ThreadCompactStartParams, ThreadCompactStartResponse, ThreadForkParams,
-    ThreadForkResponse, ThreadItemPayload, ThreadReadParams, ThreadReadResponse, ThreadStartParams,
+    ConfigReadResponse, ConfigWriteResponse, DynamicToolCallOutputContentItem,
+    DynamicToolCallResponse, FileChangeApprovalDecision, FileChangeRequestApprovalResponse,
+    GetAccountParams, GetAccountRateLimitsResponse, GetAccountResponse, InitializeCapabilities,
+    InitializeParams, InitializeResponse, ItemCompletedNotification, JSONRPCError,
+    JSONRPCNotification, JSONRPCRequest, JSONRPCResponse, ListMcpServerStatusParams,
+    ListMcpServerStatusResponse, McpServerStatusDetail, ModelListParams, ModelListResponse,
+    RequestId, ReviewStartParams, ReviewStartResponse, ReviewTarget, ServerRequest,
+    ThreadCompactStartParams, ThreadCompactStartResponse, ThreadForkParams, ThreadForkResponse,
+    ThreadItemPayload, ThreadReadParams, ThreadReadResponse, ThreadStartParams,
     ThreadStartResponse, ToolRequestUserInputAnswer, ToolRequestUserInputQuestion,
     ToolRequestUserInputResponse, TurnCompletedNotification, TurnStartParams, TurnStartResponse,
     TurnStatus, UserInput,
@@ -235,6 +234,8 @@ impl AppServerClient {
                 detail: Some(McpServerStatusDetail::ToolsAndAuthOnly),
                 thread_id,
                 server_name: None,
+                connector_id: None,
+                environment_id: None,
             },
         };
         self.send_request(request, "mcpServerStatus/list").await
@@ -307,6 +308,7 @@ impl AppServerClient {
         let request = ClientRequest::ModelList {
             request_id: self.next_request_id(),
             params: ModelListParams {
+                model_provider: None,
                 cursor,
                 limit: None,
                 include_hidden: Some(true),
@@ -433,17 +435,6 @@ impl AppServerClient {
                         answers: HashMap::new(),
                     },
                 };
-                send_server_response(peer, request_id, response).await?;
-                Ok(())
-            }
-            ServerRequest::CurrentTimeRead { request_id, .. } => {
-                // Codex delegates its clock to the client; respond with the
-                // current wall-clock time in whole Unix seconds.
-                let current_time_at = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                let response = CurrentTimeReadResponse { current_time_at };
                 send_server_response(peer, request_id, response).await?;
                 Ok(())
             }

@@ -268,6 +268,7 @@ impl Codex {
             current_dir,
             vec![match message {
                 Ok(message) => EventMsg::AgentMessage(AgentMessageEvent {
+                    moderation: None,
                     message,
                     phase: None,
                     memory_citation: None,
@@ -277,7 +278,6 @@ impl Codex {
                 Err(message) => EventMsg::Error(ErrorEvent {
                     message,
                     codex_error_info: None,
-                    rejected_audio_file_ids: Vec::new(),
                     misalignment: None,
                 }),
             }],
@@ -329,6 +329,7 @@ pub async fn log_event_raw(log_writer: &LogWriter, message: String) -> Result<()
     log_event_notification(
         log_writer,
         EventMsg::AgentMessage(AgentMessageEvent {
+            moderation: None,
             message,
             phase: None,
             memory_citation: None,
@@ -419,7 +420,7 @@ async fn fetch_status_message(
                 if let Some(name) = &thread.name {
                     lines.push(format!("- **Name**: {name}"));
                 }
-                lines.push(format!("- **CWD**: `{}`", thread.cwd.display()));
+                lines.push(format!("- **CWD**: `{}`", thread.cwd.render_for_ui()));
                 lines.push(format!("- **CLI version**: `{}`", thread.cli_version));
                 let source_label = format!("{:?}", thread.source).replace("VsCode", "Vibe Kanban");
                 lines.push(format!("- **Source**: `{source_label}`"));

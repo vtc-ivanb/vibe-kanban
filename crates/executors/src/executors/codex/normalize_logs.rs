@@ -981,6 +981,7 @@ fn handle_direct_item_started(
                 index: None,
                 invocation: McpInvocation {
                     server,
+                    environment_id: None,
                     tool,
                     arguments: Some(arguments),
                 },
@@ -2219,8 +2220,6 @@ pub fn normalize_logs(
                 EventMsg::Error(ErrorEvent {
                     message,
                     codex_error_info,
-                    // Host-only; nothing to show in the UI.
-                    rejected_audio_file_ids: _,
                     // Never deserialized from the wire: the field is `serde(skip)`.
                     misalignment: _,
                 }) => {
@@ -2298,6 +2297,7 @@ pub fn normalize_logs(
                     questions: event_questions,
                     auto_resolution_ms: _,
                     is_blocking: _,
+                    reply_id: _,
                 }) => {
                     state.assistant = None;
                     state.thinking = None;
@@ -2435,7 +2435,8 @@ pub fn normalize_logs(
                 | EventMsg::AuthRecoveryCompleted(..)
                 | EventMsg::ElicitationAbandoned(..)
                 | EventMsg::PrivateSessionEvent(..)
-                | EventMsg::NetworkApprovalResolved { .. } => {}
+                | EventMsg::NetworkApprovalResolved { .. }
+                | EventMsg::PermissionReplyError { .. } => {}
             }
         }
     });

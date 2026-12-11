@@ -60,12 +60,17 @@ async-trait = "0.1"
 aws-lc-sys = "0.45.0"
 aws-lc-rs = "1.18.1"
 
-# codex-otel (pulled in via codex-app-server-protocol) needs the `proxy` feature,
-# which only exists on OpenAI's forks. Mirrors the patches in openai/codex's
-# own workspace. Our relay crates stay on tokio-tungstenite 0.26 from crates.io.
+# Mirrors the patches in openai/codex's own workspace. codex-otel needs the
+# `proxy` feature from OpenAI's WebSocket forks, while Codex's SQLx patches
+# allow libsqlite3-sys 0.39 with SQLx 0.9.0. sqlx-postgres uses the same SQLx
+# revision to match the patched core. Our relay crates stay on tokio-tungstenite
+# 0.26 from crates.io.
 [patch.crates-io]
-tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186" }
-tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "4fffad30fe373adbdcffab9545e9e9bf4f2fc19f" }
+sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+sqlx-postgres = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+sqlx-sqlite = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
 
 [profile.release]
 debug = 1
