@@ -195,6 +195,39 @@ fn select_entries(select: &proto::SessionConfigSelect) -> Vec<&proto::SessionCon
     }
 }
 
+/// Provider plans label every model with the same long prefix (the plan's
+/// name), which makes the dropdown hard to scan. Drop the shared leading
+/// words, cutting at a word boundary so no name is truncated mid-word.
+fn strip_shared_name_prefix(models: &mut [ModelInfo]) {
+    if models.len() < 2 {
+        return;
+    }
+    let mut prefix_len = models[0].name.len();
+    for model in &models[1..] {
+        prefix_len = models[0]
+            .name
+            .char_indices()
+            .zip(model.name.chars())
+            .take_while(|((_, a), b)| a == b)
+            .last()
+            .map(|((i, c), _)| i + c.len_utf8())
+            .unwrap_or(0)
+            .min(prefix_len);
+    }
+    let Some(cut) = models[0].name[..prefix_len].rfind(' ').map(|i| i + 1) else {
+        return;
+    };
+    if models
+        .iter()
+        .any(|model| model.name[cut..].trim().is_empty())
+    {
+        return;
+    }
+    for model in models {
+        model.name = model.name[cut..].trim_start().to_string();
+    }
+}
+
 fn model_selector_from_defaults(defaults: &AcpSessionDefaults) -> ModelSelectorConfig {
     // Qwen reports tiers for the model it would start with, and only the
     // session can tell which model that is. Offering them for every model
@@ -202,27 +235,27 @@ fn model_selector_from_defaults(defaults: &AcpSessionDefaults) -> ModelSelectorC
     // when the session is configured, leaving it on its own default.
     let reasoning_options = reasoning_options_from_defaults(defaults);
 
-    let (models, default_model) =
-        match model_option(defaults)
-            .map(|option| &option.kind)
-            .and_then(|kind| match kind {
-                proto::SessionConfigKind::Select(select) => Some(select),
-                _ => None,
-            }) {
-            Some(select) => (
-                select_entries(select)
-                    .into_iter()
-                    .map(|entry| ModelInfo {
-                        id: entry.value.to_string(),
-                        name: entry.name.clone(),
-                        provider_id: None,
-                        reasoning_options: reasoning_options.clone(),
-                    })
-                    .collect(),
-                Some(select.current_value.to_string()),
-            ),
-            None => (Vec::new(), None),
-        };
+    let (mut models, default_model) = match model_option(defaults)
+        .map(|option| &option.kind)
+        .and_then(|kind| match kind {
+            proto::SessionConfigKind::Select(select) => Some(select),
+            _ => None,
+        }) {
+        Some(select) => (
+            select_entries(select)
+                .into_iter()
+                .map(|entry| ModelInfo {
+                    id: entry.value.to_string(),
+                    name: entry.name.clone(),
+                    provider_id: None,
+                    reasoning_options: reasoning_options.clone(),
+                })
+                .collect(),
+            Some(select.current_value.to_string()),
+        ),
+        None => (Vec::new(), None),
+    };
+    strip_shared_name_prefix(&mut models);
 
     ModelSelectorConfig {
         providers: Vec::new(),
@@ -571,6 +604,87 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["none", "low", "high", "max"]
         );
+    }
+
+    fn defaults_with_model_names(entries: &[(&str, &str)]) -> AcpSessionDefaults {
+        let options: Vec<proto::SessionConfigSelectOption> = entries
+            .iter()
+            .map(|(id, name)| {
+                proto::SessionConfigSelectOption::new(id.to_string(), name.to_string())
+            })
+            .collect();
+        AcpSessionDefaults {
+            config_options: vec![
+                proto::SessionConfigOption::select(
+                    MODEL_CONFIG_ID,
+                    "Model",
+                    entries[0].0.to_string(),
+                    options,
+                )
+                .category(proto::SessionConfigOptionCategory::Model),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shared_plan_prefix_is_stripped_from_model_names() {
+        let defaults = defaults_with_model_names(&[
+            (
+                "qwen3.8-max(openai)",
+                "[ModelStudio Token Plan for Global/Intl] qwen3.8-max",
+            ),
+            (
+                "deepseek-v4.1-flash(openai)",
+                "[ModelStudio Token Plan for Global/Intl] deepseek-v4.1-flash",
+            ),
+        ]);
+        let config = model_selector_from_defaults(&defaults);
+
+        assert_eq!(config.models[0].name, "qwen3.8-max");
+        assert_eq!(config.models[1].name, "deepseek-v4.1-flash");
+        // Selection still uses the untouched ids.
+        assert_eq!(config.models[0].id, "qwen3.8-max(openai)");
+        assert_eq!(config.default_model.as_deref(), Some("qwen3.8-max(openai)"));
+    }
+
+    #[test]
+    fn names_without_a_shared_word_prefix_are_left_alone() {
+        // The common prefix ends mid-word, so nothing may be cut.
+        let defaults = defaults_with_model_names(&[
+            ("qwen3.8-max", "qwen3.8-max"),
+            ("qwen3.8-max-preview", "qwen3.8-max-preview"),
+        ]);
+        let config = model_selector_from_defaults(&defaults);
+        assert_eq!(config.models[0].name, "qwen3.8-max");
+        assert_eq!(config.models[1].name, "qwen3.8-max-preview");
+
+        // One entry without the plan label keeps every name intact.
+        let defaults = defaults_with_model_names(&[("a", "[Plan] a"), ("b", "plain-b")]);
+        let config = model_selector_from_defaults(&defaults);
+        assert_eq!(config.models[0].name, "[Plan] a");
+        assert_eq!(config.models[1].name, "plain-b");
+    }
+
+    #[test]
+    fn prefix_cutting_stays_at_word_boundaries() {
+        let defaults = defaults_with_model_names(&[("a", "Foo Bar-a"), ("b", "Foo Bar-b")]);
+        let config = model_selector_from_defaults(&defaults);
+        assert_eq!(config.models[0].name, "Bar-a");
+        assert_eq!(config.models[1].name, "Bar-b");
+    }
+
+    #[test]
+    fn single_models_and_empty_remainders_keep_their_names() {
+        let defaults = defaults_with_model_names(&[("a", "[Plan] a")]);
+        let config = model_selector_from_defaults(&defaults);
+        assert_eq!(config.models[0].name, "[Plan] a");
+
+        // Stripping would leave the first name empty.
+        let defaults = defaults_with_model_names(&[("a", "Plan "), ("b", "Plan b")]);
+        let config = model_selector_from_defaults(&defaults);
+        assert_eq!(config.models[0].name, "Plan ");
+        assert_eq!(config.models[1].name, "Plan b");
     }
 
     #[test]
